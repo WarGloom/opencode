@@ -1,6 +1,7 @@
 import type { WidthMethod } from "@opentui/core"
 import { appendPrompt, removePrompt, type PromptInfo } from "../../prompt/history"
 import type { PromptRef } from "./index"
+import { createDraftPersistence } from "./draft-persistence"
 
 // Holds one in-progress draft per tab across Prompt remounts. A draft is
 // consumed on take: restoring it moves it out of the stash, so a stale copy
@@ -8,6 +9,27 @@ import type { PromptRef } from "./index"
 export type DraftEntry = { prompt: PromptInfo; cursor: number }
 
 const byTab = new Map<string | undefined, DraftEntry>()
+let persistence: ReturnType<typeof createDraftPersistence> | undefined
+let stateDirectory: string | undefined
+
+export function configureDraftPersistence(state: string) {
+  if (stateDirectory === state) return
+  stateDirectory = state
+  persistence = createDraftPersistence(state)
+}
+
+export function persistedDraft(sessionID: string | undefined) {
+  const prompt = persistence?.read(sessionID)
+  if (prompt?.text) return { prompt, cursor: Infinity }
+}
+
+export function persistDraft(sessionID: string | undefined, prompt: PromptInfo) {
+  persistence?.save(sessionID, prompt)
+}
+
+export function flushDraft(sessionID: string | undefined) {
+  persistence?.flush(sessionID)
+}
 
 export function takeDraft(sessionID: string | undefined) {
   const entry = byTab.get(sessionID)
@@ -17,10 +39,9 @@ export function takeDraft(sessionID: string | undefined) {
 
 export function saveDraft(sessionID: string | undefined, entry: DraftEntry) {
   byTab.set(sessionID, entry)
+  persistDraft(sessionID, entry.prompt)
 }
 
-// Prompts an undo or revert appended, oldest first, so redo can take them back while keeping
-// whatever was typed after them.
 const restored = new Map<string, { prompt: PromptInfo; at: number }[]>()
 
 const composers = new Map<string | undefined, PromptRef>()
@@ -36,8 +57,7 @@ export function registerComposer(sessionID: string | undefined, composer: Prompt
 /**
  * Appends a prompt that comes back after an await (an undo or revert) to a session's composer if one is mounted, else
  * to its stashed draft, after anything already typed there. A session view remounts with its tab, so the composer it
- * started with may be gone by then. Records where it went so a redo can take it back, unless the restore commits
- * its revert or never staged one and passes `{ redoable: false }`. Returns the composer it wrote to.
+ * started with may be gone by then. Returns the composer it wrote to.
  */
 export function appendToSessionPrompt(
   sessionID: string,
@@ -47,7 +67,7 @@ export function appendToSessionPrompt(
 ) {
   const composer = composers.get(sessionID)
   if (!composer) {
-    const draft = takeDraft(sessionID)?.prompt
+    const draft = (takeDraft(sessionID) ?? persistedDraft(sessionID))?.prompt
     const at = draft?.text.length ? draft.text.length + 2 : 0
     saveDraft(sessionID, { prompt: draft ? appendPrompt(draft, prompt, widthMethod) : prompt, cursor: Infinity })
     if (options?.redoable !== false) record(sessionID, prompt, at)
@@ -55,7 +75,6 @@ export function appendToSessionPrompt(
   }
   composer.setMode("normal")
   const before = composer.current
-  // The store write merges into the object this proxy reads, so measure before it changes.
   const at = before.text.length ? before.text.length + 2 : 0
   composer.set(appendPrompt(before, prompt, widthMethod))
   if (options?.redoable !== false) record(sessionID, prompt, at)
@@ -67,13 +86,9 @@ function record(sessionID: string, prompt: PromptInfo, at: number) {
   restored.set(sessionID, entries)
   entries.push({ prompt, at })
 }
-
-/** Drops the redo record after a submit or clear, which already took the restored text back. */
 export function forgetRestoredSessionPrompt(sessionID: string | undefined) {
   if (sessionID) restored.delete(sessionID)
 }
-
-/** Takes back the prompts a redo restored, leaving text typed after them. A remounted view reads its stashed draft. */
 export function clearRestoredSessionPrompt(sessionID: string, widthMethod: WidthMethod) {
   const entries = restored.get(sessionID)
   if (!entries) return
@@ -87,6 +102,5 @@ export function clearRestoredSessionPrompt(sessionID: string, widthMethod: Width
     return
   }
   const draft = takeDraft(sessionID)
-  if (!draft) return
-  saveDraft(sessionID, { prompt: clear(draft.prompt), cursor: draft.cursor })
+  if (draft) saveDraft(sessionID, { prompt: clear(draft.prompt), cursor: draft.cursor })
 }
