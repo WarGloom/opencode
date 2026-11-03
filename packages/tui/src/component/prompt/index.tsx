@@ -34,6 +34,10 @@ import { emptyPrompt, usePromptHistory, type ChipData, type PromptInfo, type Pro
 import {
   appendToSessionPrompt,
   forgetRestoredSessionPrompt,
+  configureDraftPersistence,
+  flushDraft,
+  persistDraft,
+  persistedDraft,
   registerComposer,
   saveDraft,
   takeDraft,
@@ -370,8 +374,6 @@ export function Prompt(props: PromptProps) {
     extmarkToPart: new Map(),
     interrupt: 0,
   })
-  // A single escape arms the interrupt for five seconds. The arm belongs to the run it was
-  // pressed in, so leaving that run clears it and the next run starts unarmed.
   createEffect(
     on(
       status,
@@ -381,7 +383,6 @@ export function Prompt(props: PromptProps) {
       { defer: true },
     ),
   )
-
   const history = usePromptHistory(() => ({ ...unwrap(store.prompt), mode: store.mode }))
   let disposed = false
   let pasteQueue = Promise.resolve()
@@ -753,6 +754,7 @@ export function Prompt(props: PromptProps) {
   function resetComposer() {
     forgetRestoredSessionPrompt(stashSessionID)
     history.reset()
+    persistDraft(stashSessionID, emptyPrompt())
     input.extmarks.clear()
     setStore("interrupt", 0)
     setStore("prompt", emptyPrompt())
@@ -764,17 +766,21 @@ export function Prompt(props: PromptProps) {
   // instance belongs to exactly one tab. Reading props.sessionID lazily would
   // observe the *next* route during onCleanup and stash under the wrong tab.
   const stashSessionID = props.sessionID
+  configureDraftPersistence(paths.state)
 
   onMount(() => {
     onCleanup(registerComposer(stashSessionID, ref))
-    const saved = takeDraft(stashSessionID)
-    if (store.prompt.text) return
-    if (saved && saved.prompt.text) {
+    const saved = takeDraft(stashSessionID) ?? persistedDraft(stashSessionID)
+    if (!store.prompt.text && saved && saved.prompt.text) {
       input.setText(saved.prompt.text)
       setStore("prompt", saved.prompt)
       restoreExtmarksFromPrompt(saved.prompt)
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
     }
+    createEffect(() => {
+      JSON.stringify(store.prompt)
+      persistDraft(stashSessionID, structuredClone(unwrap(store.prompt)))
+    })
   })
 
   onCleanup(() => {
@@ -782,6 +788,7 @@ export function Prompt(props: PromptProps) {
     if (store.prompt.text) {
       saveDraft(stashSessionID, { prompt: unwrap(store.prompt), cursor: input.cursorOffset })
     }
+    flushDraft(stashSessionID)
     setInputTarget(undefined)
     props.ref?.(undefined)
   })
