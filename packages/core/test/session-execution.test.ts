@@ -51,6 +51,7 @@ import { Agent } from "@opencode/core/agent"
 import { ID } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { daemonShells } from "./fixture/shell-daemon"
+import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
 import {
   Cause,
   Context,
@@ -81,6 +82,7 @@ const it = testEffect(
       CodeModeRepl.node,
       CodeModeSnapshotFile.node,
       Session.node,
+      SubagentAdmissionStore.node,
     ]),
   ),
 )
@@ -2885,6 +2887,7 @@ function buildExecution(
     const database = yield* Database.Service
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
+    const admissions = yield* SubagentAdmissionStore.Service
     const jobs = overrideJobs ?? (yield* Job.Service)
     const sessions = yield* Session.Service
     const inbox = yield* SessionInbox.Service
@@ -2944,6 +2947,7 @@ function buildExecution(
           ),
         ),
         Layer.provide(Layer.succeed(SessionInbox.Service, inbox)),
+        Layer.provide(Layer.succeed(SubagentAdmissionStore.Service, admissions)),
         // Do not reuse the outer harness's selector with its already-captured Location map.
         Layer.provide(
           AppNodeBuilder.build(Instance.node, [LocationServiceMap.node.replace(locations)]).pipe(Layer.fresh),

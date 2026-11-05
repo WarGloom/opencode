@@ -84,6 +84,12 @@ export class InvalidDurableEventError extends Schema.TaggedError<InvalidDurableE
   },
 ) {}
 
+export class StaleAggregateError extends Schema.TaggedError<StaleAggregateError>()("Bus.StaleAggregate", {
+  aggregateID: Schema.String,
+  expected: Schema.Number,
+  actual: Schema.Number,
+}) {}
+
 const envelope = (aggregateID: string, seq: number, version: number) => ({
   aggregateID,
   seq: Event.Seq.make(seq),
@@ -128,6 +134,8 @@ export interface PublishOptions<E = never> {
    * A failure rolls back the transaction, publishes nothing and surfaces from `publish`.
    */
   readonly commit?: (seq: number) => Effect.Effect<void, E>
+  /** Commit only when the aggregate is still at this sequence. */
+  readonly expectedSequence?: number
 }
 
 export type PublishInput<D extends Event.DurableDefinition = Event.DurableDefinition, E = never> = readonly [
@@ -324,6 +332,7 @@ export function configured(options?: Options) {
           readonly definition: Event.DurableDefinition
           readonly event: Event.Payload
           readonly commit?: (seq: number) => Effect.Effect<void, E>
+          readonly expectedSequence?: number
         }
 
         function commitDurableEvents<E = never>(
@@ -335,6 +344,7 @@ export function configured(options?: Options) {
             readonly ownerID?: string
             readonly strictOwner?: boolean
           },
+          expectedSequence?: number,
         ) {
           return Effect.gen(function* () {
             const first = items[0]
@@ -362,6 +372,10 @@ export function configured(options?: Options) {
                         // Replay validates the supplied sequence against the owner's actual cursor.
                         const row = input ? yield* cursor(db, aggregateID) : undefined
                         const latest = input ? (row?.seq ?? -1) : yield* latestSequence(db, aggregateID)
+                        if (expectedSequence !== undefined && latest !== expectedSequence)
+                          return yield* Effect.die(
+                            new StaleAggregateError({ aggregateID, expected: expectedSequence, actual: latest }),
+                          )
                         const encode = (item: PendingEvent<E>) =>
                           Schema.encodeUnknownSync(item.definition.data)(item.event.data) as Record<string, unknown>
                         if (input?.strictOwner && row?.ownerID && row.ownerID !== input.ownerID) {
@@ -512,8 +526,17 @@ export function configured(options?: Options) {
                 }),
               )
             }
+            const expected = items.find((item) => item.expectedSequence !== undefined)?.expectedSequence
+            if (items.some((item) => item.expectedSequence !== undefined && item.expectedSequence !== expected)) {
+              return yield* Effect.die(
+                new InvalidDurableEventError({
+                  type: items[0].event.type,
+                  message: "Published events must use the same expected aggregate sequence",
+                }),
+              )
+            }
             const publish = Effect.gen(function* () {
-              const committed = yield* commitDurableEvents(items, aggregateID)
+              const committed = yield* commitDurableEvents(items, aggregateID, undefined, expected)
               if (!committed) return []
               yield* Effect.forEach(committed.events, (event) => notify(event, true), { discard: true })
               return committed.events
@@ -528,6 +551,7 @@ export function configured(options?: Options) {
           definition: D,
           event: Event.Payload<D>,
           commit?: PublishOptions<E>["commit"],
+          expectedSequence?: number,
         ) {
           return Effect.gen(function* () {
             if (!definition.durable && commit)
@@ -537,9 +561,16 @@ export function configured(options?: Options) {
                   message: "Local commit hooks require a durable event",
                 }),
               )
+            if (!definition.durable && expectedSequence !== undefined)
+              return yield* Effect.die(
+                new InvalidDurableEventError({
+                  type: event.type,
+                  message: "Expected aggregate sequences require a durable event",
+                }),
+              )
             if (definition.durable) {
               const committed = yield* publishDurableEvents([
-                { definition, event: event as Event.Payload, commit },
+                { definition, event: event as Event.Payload, commit, expectedSequence },
               ])
               return (committed[0] ?? event) as Event.Payload<D>
             }
@@ -603,7 +634,7 @@ export function configured(options?: Options) {
         ) {
           return Effect.gen(function* () {
             const event = (yield* makePayload(definition, data, options)) as Event.Payload<D>
-            return yield* publishEvent(definition, event, options?.commit)
+            return yield* publishEvent(definition, event, options?.commit, options?.expectedSequence)
           })
         }
 
@@ -614,6 +645,7 @@ export function configured(options?: Options) {
                 definition,
                 // The tuple's own commit types are what PublishError<I> reads; the loop erases them to unknown.
                 commit: options?.commit as PublishOptions<PublishError<I>>["commit"],
+                expectedSequence: options?.expectedSequence,
                 event,
               })),
             )

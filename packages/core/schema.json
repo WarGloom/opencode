@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "84cdee43-fdf1-4e5d-a919-5e126244029f",
-  "prevIds": ["6814a1c8-6a05-4747-aee2-8518bfc79597"],
+  "id": "1fac3e08-2975-4cca-8732-156a2dde94cb",
+  "prevIds": ["84cdee43-fdf1-4e5d-a919-5e126244029f"],
   "ddl": [
     {
       "name": "account_state",
@@ -106,6 +106,10 @@
     },
     {
       "name": "session_asset",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_child_preparation",
       "entityType": "tables"
     },
     {
@@ -2122,6 +2126,56 @@
       "autoincrement": false,
       "default": null,
       "generated": null,
+      "name": "admission_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "child_session_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "status",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
       "name": "id",
       "entityType": "columns",
       "table": "session_inbox"
@@ -3028,6 +3082,17 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
+      "name": "fk_session_child_preparation_session_id_session_v2_id_fk",
+      "entityType": "fks",
+      "table": "session_child_preparation"
+    },
+    {
+      "columns": ["session_id"],
+      "tableTo": "session_v2",
+      "columnsTo": ["id"],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
       "name": "fk_session_inbox_session_id_session_v2_id_fk",
       "entityType": "fks",
       "table": "session_inbox"
@@ -3288,6 +3353,13 @@
       "nameExplicit": false,
       "name": "session_asset_pk",
       "table": "session_asset",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["admission_id"],
+      "nameExplicit": false,
+      "name": "session_child_preparation_pk",
+      "table": "session_child_preparation",
       "entityType": "pks"
     },
     {
@@ -3709,6 +3781,24 @@
       "name": "session_asset_blob_idx",
       "entityType": "indexes",
       "table": "session_asset"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "status",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_child_preparation_session_status_idx",
+      "entityType": "indexes",
+      "table": "session_child_preparation"
     },
     {
       "columns": [
