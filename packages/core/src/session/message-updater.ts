@@ -184,10 +184,16 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
         SessionMessage.Skill.make({
           id: SessionMessage.ID.fromEvent(event.id),
           type: "skill",
-          skill: event.data.id,
-          name: event.data.name,
-          text: event.data.text,
-          metadata: event.metadata,
+          activationID: event.data.activationID,
+          agent: event.data.agent,
+          source: event.data.source,
+          skill: event.data.skill.id,
+          name: event.data.skill.name,
+          definition: event.data.skill,
+          arguments: event.data.arguments,
+          revision: event.data.revision,
+          text: event.data.content,
+          metadata: event.data.metadata,
           time: { created },
         }),
       )
@@ -493,6 +499,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
     case "session.permissions":
     case "session.deleted":
     case "session.forked":
+    case "session.child.accepted":
+    case "session.child.prepared":
+    case "session.child.resolved":
     case "session.inbox.delivered":
     case "session.inbox.enqueued":
     case "session.inbox.cancelled":

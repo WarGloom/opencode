@@ -133,6 +133,7 @@ export const make = (deps: Deps) => {
     periods.delete(sessionID)
     held.delete(sessionID)
   }
+  const periodStartSeq = (sessionID: SessionSchema.ID) => Effect.sync(() => periods.get(sessionID)?.startedSeq)
 
   const resolveBody = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
@@ -410,9 +411,18 @@ export const make = (deps: Deps) => {
     // With subagent_join observed off during the drain, mark the Job settling before reading the
     // Session or touching its Location, matching the flag-off path exactly.
     const flagOffAtDrain = observedJoin === false
-    const earlyJobState = flagOffAtDrain
-      ? yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
-      : undefined
+    const jobState = yield* deps.jobs.prepareSubagentReport(
+      sessionID,
+      period?.boundGeneration,
+      period === undefined && outcome.type === "interrupted" && outcome.reason === "user",
+    )
+    if (jobState.mode === "foreground") {
+      return {
+        commit: () => deps.store.release(sessionID),
+        deliver: Effect.void,
+      }
+    }
+    const earlyJobState = flagOffAtDrain ? jobState : undefined
     const initial = yield* deps.store.get(sessionID)
     const marker = initial ? CodeModeAgents.sessionMarker(sessionID, initial.metadata) : undefined
     const liveJob = flagOffAtDrain ? false : (yield* deps.jobs.get(sessionID))?.status === "running"
@@ -570,5 +580,5 @@ export const make = (deps: Deps) => {
     return { mode: jobState.mode, commit, deliver }
   })
 
-  return { started, setJoin, clear, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
+  return { started, setJoin, clear, periodStartSeq, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
 }
