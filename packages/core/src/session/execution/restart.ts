@@ -46,6 +46,7 @@ import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 import { SessionStopTree } from "../stop-tree.js"
 import { SessionSynthetic } from "../synthetic.js"
+import { SubagentAdmissionStore } from "../subagent-admission-store.js"
 
 const CONTINUE_AFTER_SERVER_RESTART =
   "The server restarted while you were working. Continue from where you left off without repeating completed work."
@@ -134,6 +135,7 @@ export const layer = (options?: Options) =>
       const execution = yield* SessionExecution.Service
       const bus = yield* Bus.Service
       const jobs = yield* Job.Service
+      const admissions = yield* SubagentAdmissionStore.Service
       const sessions = yield* Session.Service
       const inbox = yield* SessionInbox.Service
       const instances = yield* Instance.Service
@@ -1062,6 +1064,9 @@ export const layer = (options?: Options) =>
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
           yield* transferWakeOnRestart()
+          const owned = new Set((yield* admissions.list())
+            .filter((entry) => entry.status === "accepted" || entry.status === "running")
+            .map((entry) => entry.childSessionID))
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned
@@ -1180,6 +1185,8 @@ export const layer = (options?: Options) =>
           const notices: Notices = {
             synthetic: SessionSynthetic.make(store, inbox, deferredPoke),
           }
+          // A plugin drives and recovers the children it admitted, so the host gives up their claims.
+          yield* Effect.forEach(owned, (sessionID) => store.release(sessionID), { discard: true })
           // Reports settled before the crash still reach an abandoned parent's inbox, without waking it.
           const quiet: Notices = { synthetic: (input) => notices.synthetic({ ...input, resume: false }) }
           yield* Effect.gen(function* () {
@@ -1524,6 +1531,7 @@ export const layer = (options?: Options) =>
                   unaccounted.delete(recovery.childSessionID)
                   return
                 }
+                if (recovery.pluginID !== undefined) return
                 const to = abandoned.has(recovery.parentSessionID) ? quiet : notices
                 const recovered = yield* recoverSubagent(background, recovery, to, suspendedClaims, unaccounted)
                 if (recovered === "resume") resumable.push({ background, recovery })
@@ -1537,7 +1545,7 @@ export const layer = (options?: Options) =>
             // claimed execution before starting any of them, leaving running jobs to SubagentJob.
             const resumed = yield* execution.active
             const direct = yield* Effect.filter(
-              (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID)),
+              (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID) && !owned.has(sessionID)),
               Effect.fnUntraced(function* (sessionID) {
                 // A Code Mode child is never resumed by this loop. An agent.start() worker has nobody awaiting it after
                 // a restart, and a durable agent() child is resumed by the wait of the script whose run this boot took
@@ -1618,7 +1626,7 @@ export const layer = (options?: Options) =>
           yield* SessionDoorbell.listRinging(db).pipe(
             Effect.flatMap((ringing) =>
               Effect.forEach(
-                ringing.filter((sessionID) => !unaccounted.has(sessionID)),
+                ringing.filter((sessionID) => !unaccounted.has(sessionID) && !owned.has(sessionID)),
                 (sessionID) =>
                   Effect.suspend(() =>
                     (execution.silenceIdle?.(sessionID) ?? Effect.succeed(false)).pipe(
@@ -1650,5 +1658,6 @@ export const node = makeGlobalNode({
     Database.node,
     Shell.daemonNode,
     CodeModeSnapshotFile.node,
+    SubagentAdmissionStore.node,
   ],
 })

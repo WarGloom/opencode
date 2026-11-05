@@ -108,6 +108,7 @@ export const make = (deps: Deps) => {
     periods.delete(sessionID)
     held.delete(sessionID)
   }
+  const periodStartSeq = (sessionID: SessionSchema.ID) => Effect.sync(() => periods.get(sessionID)?.startedSeq)
 
   const resolveBody = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
@@ -444,7 +445,18 @@ export const make = (deps: Deps) => {
     const cursor = priorHeld ? priorHeld.startedSeq : (savedAfterSeq ?? period?.startedSeq)
     const boundGeneration = period?.boundGeneration ?? priorHeld?.boundGeneration
     if (priorHeld) held.delete(sessionID)
-    const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, boundGeneration)
+    const jobState = yield* deps.jobs.prepareSubagentReport(
+      sessionID,
+      boundGeneration,
+      period === undefined && outcome.type === "interrupted" && outcome.reason === "user",
+    )
+    if (jobState.mode === "foreground") {
+      return {
+        mode: jobState.mode,
+        commit: () => deps.store.release(sessionID),
+        deliver: Effect.void,
+      }
+    }
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.
     if (
       (!initial?.parentID || Automation.isRunSession(sessionID) || marker !== undefined) &&
@@ -507,5 +519,5 @@ export const make = (deps: Deps) => {
     return { mode: jobState.mode, commit, deliver }
   })
 
-  return { started, clear, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
+  return { started, clear, periodStartSeq, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
 }

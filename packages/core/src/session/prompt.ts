@@ -5,6 +5,7 @@ import { PromptInput } from "@opencode/schema/prompt-input"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
+import { ActivationID } from "@opencode/schema/skill"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Effect, Option, Schema } from "effect"
 import path from "path"
@@ -18,6 +19,8 @@ import { Skill } from "../skill.js"
 import { SessionBlob } from "./blob.js"
 import { AttachmentError, SkillNotFoundError } from "./error.js"
 import { SessionStored } from "./stored.js"
+import { SessionSkill } from "./skill.js"
+import { Instance } from "../instance/service.js"
 
 // Image types the resizer can decode; others such as HEIC and AVIF go to the provider unchanged.
 const RESIZABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"])
@@ -29,12 +32,19 @@ export type Input = {
   skills?: PromptInput.Prompt["skills"]
   metadata?: Record<string, unknown>
   delivery?: SessionInbox.Delivery
+  acceptedSkillActivations?: readonly ActivationID[]
 }
+
+export class AcceptedSkillConflictError extends Schema.TaggedError<AcceptedSkillConflictError>()(
+  "SessionPrompt.AcceptedSkillConflict",
+  { sessionID: Schema.String, messageID: Schema.String },
+) {}
 
 export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
   session: Session.Info
   messageID: SessionMessage.ID
   input: Input
+  instances: Instance.Interface
 }) {
   yield* Plugin.awaitActivation
   const hooks = yield* PluginHooks.Service
@@ -50,12 +60,85 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
     metadata: structuredClone(request.input.metadata),
     delivery: request.input.delivery ?? "steer",
   })
-  const prompt = yield* materialize(event.prompt, { stage: true })
+  const input = event.prompt
+  const files = input.files
+    ? yield* Effect.forEach(input.files, (file) => materializeAttachment(file, true), { concurrency: 8 })
+    : undefined
+  const requested = input.skills
+  const accepted = request.input.acceptedSkillActivations
+  if (accepted !== undefined && accepted.length !== (requested?.length ?? 0))
+    return yield* new AcceptedSkillConflictError({ sessionID: request.session.id, messageID: request.messageID })
+  const selected = yield* Effect.gen(function* () {
+    if (!requested?.length) return undefined
+    // Skill content reaches the model once per prompt, through the first attachment of each skill.
+    const prepared = new Set<Skill.ID>()
+    if (accepted)
+      return yield* Effect.forEach(requested, (attachment, index) =>
+        Effect.gen(function* () {
+          const activation = yield* SessionSkill.accepted(request.session.id, accepted[index]!)
+          if (
+            !activation ||
+            activation.skill.id !== attachment.id ||
+            activation.arguments !== attachment.arguments ||
+            activation.source.kind !== "prompt" ||
+            activation.source.messageID !== request.messageID ||
+            activation.source.selectionIndex !== index
+          )
+            return yield* new AcceptedSkillConflictError({
+              sessionID: request.session.id,
+              messageID: request.messageID,
+            })
+          const include = !prepared.has(activation.skill.id)
+          prepared.add(activation.skill.id)
+          return {
+            id: activation.skill.id,
+            name: activation.skill.name,
+            arguments: activation.arguments,
+            text: include ? activation.content : undefined,
+            mention: attachment.mention,
+            activation: undefined,
+          }
+        }),
+      )
+    return yield* Effect.forEach(requested, (attachment, index) =>
+      Effect.gen(function* () {
+        const activation = yield* SessionSkill.prepare({
+          session: request.session,
+          activationID: ActivationID.make(
+            `ska_${new Bun.CryptoHasher("sha256").update(`${request.messageID}:${index}`).digest("hex").slice(0, 24)}`,
+          ),
+          source: { kind: "prompt", messageID: request.messageID, selectionIndex: index },
+          skill: attachment.id,
+          arguments: attachment.arguments,
+        }).pipe(Effect.provideService(Instance.Service, request.instances))
+        const include = !prepared.has(activation.skill.id)
+        prepared.add(activation.skill.id)
+        return {
+          id: activation.skill.id,
+          name: activation.skill.name,
+          arguments: activation.arguments,
+          text: include ? activation.content : undefined,
+          mention: attachment.mention,
+          activation,
+        }
+      }),
+    )
+  })
   return {
-    type: "user",
-    payload: SessionInbox.UserPayload.make({ ...prompt, metadata: event.metadata }),
-    delivery: event.delivery,
-  } satisfies SessionInbox.Item
+    item: {
+      type: "user",
+      payload: SessionInbox.UserPayload.make({
+        text: input.text,
+        agents: input.agents,
+        files,
+        skills: selected?.length ? selected.map(({ activation: _, ...skill }) => skill) : undefined,
+        metadata: event.metadata,
+      }),
+      delivery: event.delivery,
+    } satisfies SessionInbox.Item,
+    activations:
+      selected?.flatMap((skill): SessionSkill.Activation[] => (skill.activation ? [skill.activation] : [])) ?? [],
+  }
 })
 
 export const materialize = Effect.fn("SessionPrompt.materialize")(function* (
@@ -75,7 +158,6 @@ export const materialize = Effect.fn("SessionPrompt.materialize")(function* (
       Effect.gen(function* () {
         const name = prepared.get(attachment.id)
         if (name !== undefined) return { id: attachment.id, name, mention: attachment.mention }
-        // Resolves an MCP skill named by its `<server>:<SKILL.md URI>` too, failing with why it couldn't load.
         const skill = yield* skillService.resolve(attachment.id)
         if (!skill) return yield* new SkillNotFoundError({ skill: attachment.id })
         prepared.set(skill.id, skill.name)

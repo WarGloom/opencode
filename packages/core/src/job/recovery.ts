@@ -38,7 +38,7 @@ export const OutstandingItem = Schema.Union([
   Image,
   Video,
   CodeMode,
-  Schema.Struct({ ...subagent, sessionID: SessionSchema.ID }),
+  Schema.Struct({ ...subagent, sessionID: SessionSchema.ID, wakes: Schema.optionalKey(Schema.Boolean) }),
 ])
 export type OutstandingItem = typeof OutstandingItem.Type
 
@@ -66,6 +66,10 @@ export const RecoverySchema = Schema.Union([
     outstanding: Schema.optionalKey(Schema.Array(OutstandingItem)),
     /** Report cursor: only turns after this sequence belong to a held subagent's next report. */
     afterSeq: Schema.optionalKey(Schema.Number),
+    pluginID: Schema.optionalKey(Schema.String),
+    admissionID: Schema.optionalKey(Schema.String),
+    generation: Schema.optionalKey(Schema.String),
+    completion: Schema.optionalKey(Schema.Literals(["parent", "none"])),
   }),
 ])
 
