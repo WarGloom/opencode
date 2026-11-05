@@ -195,11 +195,14 @@ const layer = Layer.effect(
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
+                const boundary = yield* inbox.idleBoundary(sessionID)
+                if (!boundary) continue
                 yield* restore(
                   SessionBackground.outstanding(jobs, store, sessionID).pipe(
-                    Effect.flatMap((background) =>
-                      hooks.trigger("session", "experimental.idle", { sessionID, background }),
-                    ),
+                    Effect.flatMap((background) => {
+                      const event = { sessionID, background, admit: boundary.admit }
+                      return hooks.trigger("session", "experimental.idle", event)
+                    }),
                   ),
                 )
                 if (!(yield* SessionInbox.has(db, sessionID, "input"))) return DrainResult.Complete()
@@ -233,6 +236,7 @@ const layer = Layer.effect(
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
         const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
+        if (continuing === "compaction-vetoed") return DrainResult.Complete()
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
@@ -279,6 +283,7 @@ const layer = Layer.effect(
       let recoverSignature = true
       let recoverContinuation = true
       let retryAttempt: number | undefined
+      let compactionVetoed = false
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded =
@@ -288,9 +293,20 @@ const layer = Layer.effect(
           ))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
+        let autoCompactionEnabled = true
+        const compacted = yield* compaction.compact({
+          reason: "auto",
+          context: loaded,
+          estimate,
+          onApplied: (applied) =>
+            continueAfterCompaction(loaded, applied).pipe(
+              Effect.tap((enabled) => Effect.sync(() => (autoCompactionEnabled = enabled))),
+              Effect.asVoid,
+            ),
+        })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
+          if (!autoCompactionEnabled) return "compaction-vetoed" as const
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
@@ -366,8 +382,19 @@ const layer = Layer.effect(
             recoverOverflow: Effect.suspend(() =>
               recoverOverflow
                 ? compaction
-                    .compact({ reason: "overflow", context: loaded, estimate })
-                    .pipe(Effect.map((result) => result.status === "completed"))
+                    .compact({
+                      reason: "overflow",
+                      context: loaded,
+                      estimate,
+                      onApplied: (applied) =>
+                        continueAfterCompaction(loaded, applied).pipe(
+                          Effect.tap((enabled) => Effect.sync(() => (compactionVetoed = !enabled))),
+                          Effect.asVoid,
+                        ),
+                    })
+                    .pipe(
+                      Effect.map((result) => result.status === "completed"),
+                    )
                 : Effect.succeed(false),
             ),
             recoverSignature: Effect.sync(() => {
@@ -438,6 +465,7 @@ const layer = Layer.effect(
           Compacted: Effect.fnUntraced(function* () {
             recoverOverflow = false
             assistantMessageID = SessionMessage.ID.create()
+            if (compactionVetoed) return "compaction-vetoed" as const
           }),
           RequireSignature: Effect.fnUntraced(function* () {
             recoverSignature = false
@@ -448,6 +476,22 @@ const layer = Layer.effect(
         })
         if (completed !== undefined) return completed
       }
+    })
+
+    const continueAfterCompaction = Effect.fn("SessionRunner.continueAfterCompaction")(function* (
+      loaded: SessionContext.Loaded,
+      applied: SessionCompaction.Applied,
+    ) {
+      const event = {
+        sessionID: loaded.session.id,
+        compactionID: applied.compactionID,
+        reason: applied.reason,
+        agent: loaded.agent.id,
+        model: loaded.model.ref,
+        enabled: true,
+      }
+      yield* hooks.trigger("session", "experimental.compaction.continue", event)
+      return event.enabled
     })
 
     const settleStaleCompactions = Effect.fn("SessionRunner.settleStaleCompactions")(function* (
