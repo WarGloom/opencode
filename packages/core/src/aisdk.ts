@@ -303,9 +303,15 @@ function modelFromLanguage(info: RuntimeInfo, entry: LanguageEntry) {
     name: "ai-sdk",
     kind: "language",
     async *stream(request, context) {
-      const options = await Promise.try(() => callOptions(request, entry.packageName, modelID, optionKey)).catch(
-        invalid,
-      )
+      const options = await Promise.try(() =>
+        callOptions(
+          request,
+          entry.packageName,
+          modelID,
+          optionKey,
+          info.compatibility?.supportsPromptCacheKey !== false,
+        ),
+      ).catch(invalid)
       const result = await Promise.try(() =>
         callFetch.run(context.fetch, () => entry.language.doStream(options)),
       ).catch(failure)
@@ -437,12 +443,23 @@ function mapBodyToProviderOptions(model: RuntimeInfo, packageName: string) {
   }
 }
 
+// OpenAI limits `prompt_cache_key` to 64 characters; clamp with unicode-aware slicing.
+const PROMPT_CACHE_KEY_MAX_LENGTH = 64
+
+function sessionPromptCacheKey(request: LLMRequest) {
+  if (request.cache === "none" || request.affinity === undefined) return undefined
+  return Array.from(request.affinity).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH).join("")
+}
+
 function callOptions(
   request: LLMRequest,
   packageName: string | undefined,
   modelID: ID,
   optionKey: string,
+  supportsPromptCacheKey: boolean,
 ): LanguageModelV3CallOptions {
+  const promptCacheKey =
+    optionKey === "openai" && supportsPromptCacheKey ? sessionPromptCacheKey(request) : undefined
   return {
     prompt: prompt(request),
     maxOutputTokens: request.maxTokens,
@@ -456,7 +473,12 @@ function callOptions(
     tools: request.tools.flatMap((entry) => (entry.type === "tool" ? [tool(entry)] : [])),
     toolChoice: toolChoice(request.toolChoice),
     headers: request.http?.headers,
-    providerOptions: requestProviderOptions(request.native, packageName, modelID, optionKey),
+    providerOptions: requestProviderOptions(
+      promptCacheKey === undefined ? request.native : { promptCacheKey, ...request.native },
+      packageName,
+      modelID,
+      optionKey,
+    ),
   }
 }
 
