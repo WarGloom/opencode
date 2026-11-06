@@ -54,13 +54,14 @@ interface Input {
   readonly assistantMessageID: SessionMessage.ID
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
-  readonly prepared: Omit<SessionModelRequest.Prepared, "event">
+  readonly prepared: Omit<SessionModelRequest.Prepared, "event" | "retryConnection">
   /** Set when this attempt runs because an earlier one in the step scheduled a retry. */
   readonly retryAttempt?: number
   readonly retry: (
     cause: AIError,
     error: SessionError.Error,
     retry: boolean,
+    outputStarted: boolean,
   ) => Effect.Effect<{ readonly retry: false } | SessionRunnerRetry.Decision>
   readonly recoverContinuation: boolean
   /** A tool whose successful call ends this turn without another model step. */
@@ -316,6 +317,7 @@ export const make = Effect.gen(function* () {
                   llmFailure,
                   llmError,
                   llmFailure.isRetryable || (recorded.outputStarted && isInterruptedStream(llmFailure)),
+                  recorded.outputStarted,
                 ),
               )
             : undefined
