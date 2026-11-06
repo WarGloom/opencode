@@ -392,7 +392,14 @@ function modelFromLanguage(info: RuntimeInfo, language: LanguageModelV3) {
       body: {
         from: (request) =>
           Effect.try({
-            try: () => callOptions(request, packageName, info.modelID ?? info.id, optionKey),
+            try: () =>
+              callOptions(
+                request,
+                packageName,
+                info.modelID ?? info.id,
+                optionKey,
+                info.compatibility?.supportsPromptCacheKey !== false,
+              ),
             catch: (cause) =>
               cause instanceof AIError ? cause : ProviderShared.invalidRequest("Invalid AI SDK request", cause),
           }),
@@ -495,8 +502,11 @@ function callOptions(
   packageName: string | undefined,
   modelID: ID,
   optionKey: string,
+  supportsPromptCacheKey: boolean,
 ): LanguageModelV3CallOptions {
   const flat = ProviderShared.flattenRequest(request)
+  const promptCacheKey =
+    optionKey === "openai" && supportsPromptCacheKey ? ProviderShared.promptCacheKey(request) : undefined
   return {
     prompt: prompt(flat),
     maxOutputTokens: request.maxTokens,
@@ -510,7 +520,12 @@ function callOptions(
     tools: ProviderShared.flattenTools(flat.tools).map(tool),
     toolChoice: toolChoice(flat.toolChoice),
     headers: request.http?.headers,
-    providerOptions: requestProviderOptions(request.native, packageName, modelID, optionKey),
+    providerOptions: requestProviderOptions(
+      promptCacheKey === undefined ? request.native : { promptCacheKey, ...request.native },
+      packageName,
+      modelID,
+      optionKey,
+    ),
   }
 }
 
