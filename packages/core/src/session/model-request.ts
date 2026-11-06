@@ -82,6 +82,9 @@ export interface Prepared<Event = SessionRequest> {
   /** Provide around the call: the WebSocket pool and this request's plugin taps, when it uses WebSocket. */
   readonly context?: Context.Context<never>
   readonly retry: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
+  readonly retryConnection: (
+    event: PluginHooks.Domains["session"]["experimental.retry.connection"],
+  ) => Effect.Effect<void>
   /** Runs a tool call against the tools this request advertised. */
   readonly executeTool: (
     input: Parameters<Tool.Snapshot["execute"]>[0],
@@ -646,8 +649,12 @@ export const layer = Layer.effect(
         context: transport.context(interceptor),
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
-        // Permission and question tools raise interaction errors as defects. Promise plugins
-        // can also rethrow them wrapped in a Tool.Error.
+        retryConnection: (event: Parameters<Prepared["retryConnection"]>[0]) =>
+          hooks.trigger("session", "experimental.retry.connection", event).pipe(Effect.asVoid),
+        // Permission.assert and the question tool throw declines as defects so tools cannot
+        // catch them and turn a "no" into model-visible output. Recover them here as failures,
+        // including declines a tool rethrew and its wrapper attached to a Tool.Error, as Promise
+        // plugin tools do.
         executeTool: (call: Parameters<Prepared["executeTool"]>[0]) =>
           tools.execute({ ...call, definitions: hooked }).pipe(
             Effect.catchCauseFilter(
