@@ -19,6 +19,7 @@ import { Credential } from "./credential.js"
 import { Flag } from "./flag.js"
 import { Identity } from "./identity.js"
 import { Integration } from "./integration.js"
+import { IntegrationConnection } from "./integration/connection.js"
 import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./model.js"
 import type { RuntimeInfo } from "./model.js"
 import { Npm } from "@opencode/util/npm"
@@ -130,6 +131,8 @@ export interface Resolved {
   readonly ref: Ref
   /** The stored credential the route authenticates with. Unset for an environment key or an identity token. */
   readonly credentialID?: Credential.ID
+  /** Non-secret identity of the selected integration connection; undefined when unknown. */
+  readonly connectionKey?: string
   /** Catalog capabilities used to shape requests before provider lowering. */
   readonly capabilities: Capabilities
   /** Catalog pricing in dollars per million tokens. */
@@ -618,6 +621,7 @@ export const layer = Layer.effect(
         token === undefined
           ? yield* integrations.connection.active(provider?.integrationID ?? Integration.ID.make(selected.providerID))
           : undefined
+      const connectionKey = IntegrationConnection.key(connection)
       const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
       const selectedVariant = yield* withVariant(selected, variant)
       const headers = yield* authorized(identities.headers(selectedVariant.headers))
@@ -665,10 +669,11 @@ export const layer = Layer.effect(
         credential,
         credentialID: connection?.type === "credential" ? connection.id : undefined,
         runtimeInfo,
+        connectionKey,
       }
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
-      const { provider, credential, credentialID, runtimeInfo } = yield* prepare(selected, variant)
+      const { provider, credential, credentialID, runtimeInfo, connectionKey } = yield* prepare(selected, variant)
       // AI SDK packages read their own environment, so they keep their settings.
       const built = yield* fromCatalogModel(
         Provider.isAISDK(runtimeInfo.package) ? runtimeInfo : withKeylessAuth(provider, credential, runtimeInfo),
@@ -679,6 +684,7 @@ export const layer = Layer.effect(
       const model = toolUpdates ? built : withoutToolUpdates(built)
       return {
         model,
+        connectionKey,
         ref: Ref.make({
           id: selected.id,
           providerID: selected.providerID,
