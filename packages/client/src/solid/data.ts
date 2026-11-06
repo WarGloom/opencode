@@ -2299,16 +2299,10 @@ export function createData(config: CreateDataInput) {
             ])
             const sessions = [info, ...children].filter((session) => (deletedAt.get(session.id) ?? 0) <= started)
             batch(() => {
-              setStore(
-                "session",
-                "info",
-                produce((draft) => {
-                  for (const session of sessions) {
-                    const move = moves.get(session.id)
-                    draft[session.id] = move ? { ...session, ...move } : session
-                  }
-                }),
-              )
+              for (const session of sessions) {
+                const move = moves.get(session.id)
+                setStore("session", "info", session.id, reconcile(move ? { ...session, ...move } : session))
+              }
               for (const session of sessions) {
                 clearDeleted(session.id)
                 sync.complete(`session:${session.id}`)
