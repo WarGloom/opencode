@@ -47,6 +47,8 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new SyntheticConflictError({ sessionID, inputID: id })),
       )
     if (input.resume === false || (yield* get).revert) return admitted
+    // A consumed redelivery has nothing left to deliver, so it neither marks a restart wake nor wakes the Session.
+    if (!(yield* inbox.list(sessionID)).some((item) => item.id === admitted.id)) return admitted
     // A wake lost to a shutdown or crash is replayed by the next boot until a turn delivers the notice.
     yield* db
       .update(SessionInboxTable)
