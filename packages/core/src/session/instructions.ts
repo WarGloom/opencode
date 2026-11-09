@@ -1,31 +1,29 @@
 export * as SessionInstructions from "./instructions.js"
 
 import type { PlatformPath } from "path"
-import { Context, Effect, Layer, Option, Ref, Result, Schema } from "effect"
+import { createPatch } from "diff"
+import { Context, Effect, Layer, Ref, Result, Schema } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { comparablePathKey, containsDirectory, sameDirectory } from "@opencode/util/path"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Environment } from "../environment/index.js"
 import { EnvironmentPath } from "../environment/path.js"
 import type { FileAccess } from "../file-access.js"
 import { InstructionDiscovery } from "../instruction-discovery.js"
 import { Instructions } from "../instructions/index.js"
 import { Location } from "../location.js"
+import { Permission } from "../permission.js"
 import { SessionEvent } from "./event.js"
 import { MessageDecodeError } from "./error.js"
-import { SessionHistory } from "./history.js"
-import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
+import { previouslyInjected, retainedPaths } from "./instruction-ledger.js"
 
 // Guidance belongs in context; a file this large is not guidance, so it is skipped instead of crowding out history.
 export const MAX_BYTES = 512 * 1024
 const decoder = new TextDecoder()
-
-const InjectedMetadata = Schema.Struct({
-  instruction: Schema.Struct({ paths: Schema.Array(Schema.String) }),
-})
 
 export interface Interface {
   readonly discover: (input: {
@@ -33,8 +31,12 @@ export interface Interface {
     readonly target: FileAccess.Target
     readonly workingDirectory: { readonly absolute: string; readonly environment: Environment.Interface }
     readonly isDirectory: boolean
-    readonly names: ReadonlyArray<string>
+    readonly complete?: string
   }) => Effect.Effect<void, MessageDecodeError>
+  readonly source: (input: {
+    readonly sessionID: SessionSchema.ID
+    readonly policy: Permission.Policy.Policy
+  }) => Effect.Effect<Instructions.List>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionInstructions") {}
@@ -120,13 +122,22 @@ const layer = Layer.effect(
     const environment = yield* Environment.Service
     const fs = yield* FSUtil.Service
     const location = yield* Location.Service
+    const discovery = yield* InstructionDiscovery.Service
+    const db = database.db
+    const directory = environment.local
+      ? yield* fs.resolve(location.directory)
+      : environment.path.resolve(location.directory)
     const root = environment.local
       ? yield* fs.resolve(location.project.directory)
       : environment.path.resolve(location.project.directory)
     // In-memory claim guards concurrent same-step reads; released on settle so compaction/revert re-injects.
     const inFlight = yield* Ref.make<Map<SessionSchema.ID, Set<string>>>(new Map())
+    const readHashes = yield* Ref.make<Map<string, Instructions.Hash>>(new Map())
+    const retaining = KeyedMutex.makeUnsafe<SessionSchema.ID>()
 
     const discover = Effect.fn("SessionInstructions.discover")(function* (input: Parameters<Interface["discover"]>[0]) {
+      if (!discovery.project) return
+      const names = InstructionDiscovery.filenames(discovery)
       const targetEnv = input.target.environment
       // Skip external reads on this Location's environment; paired-machine reads still walk their ancestors.
       if (targetEnv.id === environment.id && input.target.externalDirectory !== undefined) return
@@ -141,7 +152,14 @@ const layer = Layer.effect(
         targetEnv.id === input.workingDirectory.environment.id
           ? yield* resolve(input.workingDirectory.absolute)
           : undefined
-      const resolvedLocation = targetEnv.id === environment.id ? yield* resolve(location.directory) : undefined
+      const resolvedLocation = targetEnv.id === environment.id ? directory : undefined
+      if (
+        input.complete !== undefined &&
+        resolvedLocation !== undefined &&
+        exclusiveStop !== undefined &&
+        containsDirectory(exclusiveStop, resolved)
+      )
+        yield* retain(input.sessionID, resolved, input.complete)
       const home =
         targetEnv.id !== environment.id && targetEnv.home
           ? yield* targetEnv.home.pipe(Effect.catchCause(() => Effect.undefined))
@@ -167,10 +185,7 @@ const layer = Layer.effect(
       // If the read file itself is the top-priority instruction in its directory, skip that directory so we
       // neither re-inject it nor fall back to CLAUDE.md in the same directory.
       const dirs = walked
-        .filter(
-          (dir) =>
-            input.isDirectory || input.names.length === 0 || !sameDirectory(rules.join(dir, input.names[0]), resolved),
-        )
+        .filter((dir) => input.isDirectory || names.length === 0 || !sameDirectory(rules.join(dir, names[0]), resolved))
         .map((dir) => ({ dir, key: normalizeKey(format(dir)) }))
       if (dirs.length === 0) return
 
@@ -185,15 +200,18 @@ const layer = Layer.effect(
       if (claimed.length === 0) return
 
       yield* Effect.gen(function* () {
-        const alreadyInjected = yield* previouslyInjected(database.db, input.sessionID)
+        const retained =
+          targetEnv.id === environment.id && environment.local ? yield* retainedPaths(db, input.sessionID) : []
+        const active = yield* previouslyInjected(db, input.sessionID)
+        const alreadyInjected = new Set([...retained, ...active].map(normalizeKey))
         // Skip already-injected files and lower-priority fallbacks before hitting the wire, while still
         // probing higher-priority names (e.g. a newly created AGENTS.md above a previously injected CLAUDE.md).
         const pending = claimed
           .map((entry) => {
-            const injected = input.names.findIndex((name) =>
+            const injected = names.findIndex((name) =>
               alreadyInjected.has(normalizeKey(format(rules.join(entry.dir, name)))),
             )
-            return (injected < 0 ? input.names : input.names.slice(0, injected))
+            return (injected < 0 ? names : names.slice(0, injected))
               .map((name) => rules.join(entry.dir, name))
               .filter((target) => input.isDirectory || !sameDirectory(target, resolved))
           })
@@ -232,7 +250,109 @@ const layer = Layer.effect(
       )
     })
 
-    return Service.of({ discover })
+    const recognized = (file: string) =>
+      InstructionDiscovery.filenames(discovery).includes(environment.path.basename(file))
+    const eligible = (paths: readonly string[], ambient: readonly InstructionDiscovery.File[]) => {
+      if (!environment.local || !discovery.project) return []
+      const supplied = new Set(ambient.map((file) => normalizeKey(file.path)))
+      return paths.filter(
+        (file) => containsDirectory(directory, file) && recognized(file) && !supplied.has(normalizeKey(file)),
+      )
+    }
+
+    const retain = Effect.fn("SessionInstructions.retain")(function* (
+      sessionID: SessionSchema.ID,
+      filepath: string,
+      complete: string,
+    ) {
+      if (!environment.local || !recognized(filepath) || !containsDirectory(directory, filepath)) return
+      const ambient = yield* discovery.list()
+      if (!Array.isArray(ambient) || eligible([filepath], ambient).length === 0) return
+      yield* retaining.withLock(sessionID)(
+        Effect.gen(function* () {
+          const retained = yield* retainedPaths(db, sessionID)
+          if ([...retained].some((file) => normalizeKey(file) === normalizeKey(filepath))) return
+          const file = yield* readFile(environment, filepath)
+          if (!(file instanceof InstructionDiscovery.File)) return
+          const page = file.content.replace(/\r(?=\n|$)/g, "").replace(/\n$/, "")
+          if (file.content !== complete && page !== complete) return
+          const name = describePath(root, file.path, environment.path)
+          yield* bus.publish(SessionEvent.Synthetic, {
+            sessionID,
+            text: `Retained instruction files for this Session: ${name}`,
+            description: `Retained ${name}`,
+            metadata: { instruction: { paths: [file.path], retained: true } },
+          })
+          yield* Ref.update(readHashes, (current) =>
+            new Map(current).set(`${sessionID}:${file.path}`, Instructions.hash(file.content)),
+          )
+        }),
+      )
+    })
+
+    const source = Effect.fn("SessionInstructions.source")(function* (input: Parameters<Interface["source"]>[0]) {
+      const paths = yield* retainedPaths(db, input.sessionID).pipe(Effect.orDie)
+      const canRead = (file: string) =>
+        Permission.Policy.evaluate(
+          input.policy,
+          "read",
+          environment.path.relative(directory, file).replaceAll("\\", "/"),
+        ).effect !== "deny"
+      const ambient = paths.size > 0 ? yield* discovery.list() : []
+      const allowed = eligible([...paths], Array.isArray(ambient) ? ambient : []).filter(canRead)
+      const active = yield* previouslyInjected(db, input.sessionID).pipe(Effect.orDie)
+      const hashes = yield* Ref.updateAndGet(
+        readHashes,
+        (current) =>
+          new Map(
+            [...current].filter(
+              ([key]) => !key.startsWith(`${input.sessionID}:`) || active.has(key.slice(input.sessionID.length + 1)),
+            ),
+          ),
+      )
+      const supplied = new Map(
+        allowed.flatMap((path) => {
+          const hash = hashes.get(`${input.sessionID}:${path}`)
+          return hash === undefined ? [] : [[path, hash] as const]
+        }),
+      )
+      // Forks inherit newest epoch values, but may precede the retained reference.
+      const renderable = (files: ReadonlyArray<InstructionDiscovery.File>) =>
+        files.filter((file) => allowed.includes(file.path))
+      return Instructions.make<ReadonlyArray<InstructionDiscovery.File>>({
+        key: Instructions.Key.make("core/session-instructions"),
+        codec: Schema.toCodecJson(Schema.Array(InstructionDiscovery.File)),
+        read: Effect.gen(function* () {
+          if (!environment.local || paths.size === 0 || !discovery.project) return []
+          if (!Array.isArray(ambient)) return Instructions.unavailable
+          const files = yield* Effect.forEach(allowed, (path) =>
+            Effect.gen(function* () {
+              const canonical = yield* fs.realPath(path).pipe(
+                Effect.catchIf(
+                  (error) => error.reason._tag === "NotFound" || FSUtil.isAccessDenied(error),
+                  () => Effect.undefined,
+                ),
+              )
+              if (canonical === undefined || !containsDirectory(directory, canonical) || !recognized(canonical)) return
+              if (!canRead(canonical)) return
+              return yield* readFile(environment, canonical, path)
+            }),
+          )
+          if (files.some((file) => file === Instructions.unavailable)) return Instructions.unavailable
+          return files.filter((file) => file instanceof InstructionDiscovery.File)
+        }).pipe(Effect.orElseSucceed(() => Instructions.unavailable)),
+        render: {
+          initial: (files) => render(renderable(files)),
+          changed: (before, after) => changed(before, after, supplied),
+        },
+      }).map((source) => ({
+        ...source,
+        initial: (value: Schema.Json) =>
+          allowed.length === 0 || (Array.isArray(value) && value.length === 0) ? undefined : source.initial(value),
+      }))
+    })
+
+    return Service.of({ discover, source })
   }),
 )
 
@@ -250,30 +370,53 @@ function normalizeKey(filepath: string) {
   return parsed ? `${parsed.environment}:${comparablePathKey(parsed.path)}` : comparablePathKey(filepath)
 }
 
-function previouslyInjected(db: Database.Interface["db"], sessionID: SessionSchema.ID) {
-  return Effect.gen(function* () {
-    const history = yield* SessionHistory.synthetics(db, sessionID)
-    return new Set(
-      history
-        .filter((message): message is SessionMessage.Synthetic => message.type === "synthetic")
-        .flatMap(
-          (message) =>
-            Option.getOrUndefined(Schema.decodeUnknownOption(InjectedMetadata)(message.metadata))?.instruction.paths ??
-            [],
-        )
-        .map(normalizeKey),
-    )
-  })
-}
-
 function describePath(root: string, filepath: string, rules: PlatformPath) {
   return !EnvironmentPath.parse(filepath) && containsDirectory(root, filepath)
     ? rules.relative(root, filepath)
     : filepath
 }
 
+const render = (files: ReadonlyArray<InstructionDiscovery.File>) =>
+  files.length === 0
+    ? "No session instruction files are retained."
+    : files.map((file) => `Instructions from: ${file.path}\n${file.content}`).join("\n\n")
+
+function changed(
+  previous: ReadonlyArray<InstructionDiscovery.File>,
+  current: ReadonlyArray<InstructionDiscovery.File>,
+  supplied: ReadonlyMap<string, Instructions.Hash>,
+) {
+  const changes = Instructions.diffByKey(
+    previous,
+    current,
+    (file) => file.path,
+    (before, after) => before.content !== after.content,
+  )
+  const parts = [
+    ...changes.removed.map((file) => `The instructions from ${file.path} no longer apply.`),
+    // The complete native read already supplied the added file's body.
+    ...changes.added.map((file) =>
+      supplied.get(file.path) === Instructions.hash(file.content)
+        ? `The instructions from ${file.path} now apply for this Session.`
+        : `New instructions apply from:\n${render([file])}`,
+    ),
+    ...changes.changed.map(({ previous: before, current: after }) => {
+      const patch = createPatch(after.path, before.content, after.content, "", "", { context: 3 })
+      const diff = [
+        `The instructions from ${after.path} changed. Here's the diff:`,
+        "```diff",
+        patch.slice(patch.indexOf("@@")).trimEnd(),
+        "```",
+      ].join("\n")
+      const replacement = `The instructions changed:\n${render([after])}`
+      return diff.length < replacement.length ? diff : replacement
+    }),
+  ]
+  return parts.length === 0 ? undefined : parts.join("\n\n")
+}
+
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, Location.node],
+  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, InstructionDiscovery.node, Location.node],
 })
