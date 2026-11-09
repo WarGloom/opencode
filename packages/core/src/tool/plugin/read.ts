@@ -7,7 +7,6 @@ import { Effect, Schema } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Flag } from "../../flag.js"
 import { FileAccess } from "../../file-access.js"
-import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Permission } from "../../permission.js"
 import { SessionInstructions } from "../../session/instructions.js"
 import { AbsolutePath } from "../../schema.js"
@@ -52,7 +51,6 @@ export const Plugin = {
     const environment = yield* Environment.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const flags = yield* Flag.Service
-    const discovery = yield* InstructionDiscovery.Service
 
     yield* ctx.tool
       .transform((editor) =>
@@ -165,7 +163,14 @@ export const Plugin = {
                   target: result.target,
                   workingDirectory,
                   isDirectory: result.content.type === "directory",
-                  names: InstructionDiscovery.filenames(discovery),
+                  complete:
+                    (input.offset === undefined || input.offset === 1) &&
+                    result.content.type === "text" &&
+                    result.content.offset === 1 &&
+                    result.content.next === undefined &&
+                    result.content.oversized === undefined
+                      ? result.content.content
+                      : undefined,
                 })
                 .pipe(
                   Effect.catch(() => Effect.void),
