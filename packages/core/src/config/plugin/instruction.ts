@@ -45,7 +45,10 @@ export const Plugin = define({
       // Non-local locations (remote workspaces, bare workerd) skip the eager project walk and host
       // watchers here; SessionCwdInstructions loads remote workspace instructions lazily per step.
       const project = environment.local && discovery.project && containsDirectory(root, start)
-      const stop = home !== undefined && containsDirectory(home, start) ? home : root
+      const trusted =
+        project && discovery.root && rules.isAbsolute(discovery.root) ? yield* fs.resolve(discovery.root) : undefined
+      const stop =
+        [trusted, home].find((directory) => directory !== undefined && containsDirectory(directory, start)) ?? root
       const names = InstructionDiscovery.filenames(discovery)
       // ~/.claude/CLAUDE.md stands in for the global AGENTS.md when it is missing.
       const globalFiles =
