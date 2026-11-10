@@ -340,6 +340,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         }),
       },
       session: {
+        handoff: (input) => sessions.handoff({ ...input, pluginID, location: locationInfo() }),
         continueAfterIdle: (input) => sessions.continueAfterIdle(input),
         environment: (input) => Effect.gen(function* () {
           yield* sessions.get(input.sessionID)
