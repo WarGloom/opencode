@@ -206,10 +206,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly wake?: boolean
     readonly expectedSequence?: number
     readonly activations?: ReadonlyArray<Activation>
+    readonly commit?: Bus.PublishOptions["commit"]
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
-    const commit = request.wake ? () => SessionDoorbell.ring(db, request.sessionID) : undefined
+    const commit: Bus.PublishOptions["commit"] = request.wake
+      ? (seq) => (request.commit?.(seq) ?? Effect.void).pipe(Effect.andThen(SessionDoorbell.ring(db, request.sessionID)))
+      : request.commit
     const [first, ...rest] = request.activations ?? []
     const admitted = yield* (first
       ? bus
