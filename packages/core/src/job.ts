@@ -184,7 +184,7 @@ export interface Interface {
   readonly background: (id: string) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   /** With `quiet`, no completion notice follows and the job's outbox row is removed. */
-  readonly cancel: (id: string, options?: { readonly quiet?: boolean } | string) => Effect.Effect<Info | undefined>
+  readonly cancel: (id: string, options?: { readonly quiet?: boolean } | string, execution?: { readonly execution?: "already-interrupted" }) => Effect.Effect<Info | undefined>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
@@ -192,9 +192,11 @@ export interface Interface {
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
   readonly completeBackground: (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => Effect.Effect<void>
   /** Whether an explicit caller cancellation stopped this job (not shutdown teardown). */
+  /** Whether cancellation must also interrupt the child execution. */
   readonly isCancelled: (id: string) => Effect.Effect<boolean>
   readonly currentGeneration: (
     id: string,
+    runGeneration?: string,
   ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
   readonly prepareSubagentReport: (id: string, boundGeneration?: number, creationTickCancelled?: boolean) => Effect.Effect<SubagentReportState>
   readonly recordSubagentReport: (report: SubagentOutboxReport) => Effect.Effect<void>
@@ -578,7 +580,7 @@ export const make = Effect.gen(function* () {
   // "caller" saves a cancelled outbox row for its notice, "quiet" leaves no row and no entry because the caller
   // reports the cancel itself, and "teardown" (cancelSession) only stops the work.
   // Uninterruptible: once the entry says cancelled, the rest must run, or waiters hang and the work keeps going.
-  const cancelInternal = Effect.fnUntraced(function* (id: string, mode: "caller" | "quiet" | "teardown", generation?: string) {
+  const cancelInternal = Effect.fnUntraced(function* (id: string, mode: "caller" | "quiet" | "teardown", generation?: string, execution?: "already-interrupted") {
     const quiet = mode === "quiet"
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
@@ -593,7 +595,7 @@ export const make = Effect.gen(function* () {
         const next = {
           ...job,
           blockingSessions: new Map<SessionSchema.ID, number>(),
-          cancelledByCaller: mode !== "teardown",
+          cancelledByCaller: mode !== "teardown" && execution !== "already-interrupted",
           info: {
             ...job.info,
             status: "cancelled" as const,
@@ -636,8 +638,10 @@ export const make = Effect.gen(function* () {
     return result.info
   }, Effect.uninterruptible)
 
-  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, options) =>
-    typeof options === "string" ? cancelInternal(id, "caller", options) : cancelInternal(id, options?.quiet ? "quiet" : "caller"),
+  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, options, execution) =>
+    typeof options === "string"
+      ? cancelInternal(id, "caller", options, execution?.execution)
+      : cancelInternal(id, options?.quiet ? "quiet" : "caller", undefined, execution?.execution),
   )
 
   const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID, options) {
@@ -717,9 +721,9 @@ export const make = Effect.gen(function* () {
     ),
   )
 
-  const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id) {
+  const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id, runGeneration) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
-    if (!job) return undefined
+    if (!job || (runGeneration !== undefined && job.info.generation !== runGeneration)) return undefined
     return { generation: job.generation, running: job.info.status === "running" && !job.settling }
   })
 
