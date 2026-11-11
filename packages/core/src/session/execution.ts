@@ -41,6 +41,7 @@ export interface Interface {
    * Sequence-bounded lookups use it to find only work created by this period.
    */
   readonly periodStartSeq: (sessionID: SessionSchema.ID) => Effect.Effect<number | undefined>
+  readonly bindJob: (sessionID: SessionSchema.ID, generation: string) => Effect.Effect<void>
   /**
    * Rings the Session's doorbell for newly recorded work, then pokes it. Repeated wakeups may
    * coalesce. Callers whose admission already rang the doorbell in its own transaction poke instead.
@@ -266,7 +267,7 @@ export const layer = Layer.effect(
             .pipe(Effect.orDie),
       },
       started: (sessionID, force, live, continued) =>
-        Effect.gen(function* () {
+        inbox.serialized(sessionID, Effect.gen(function* () {
           // Bind before the started publication yields to SQLite so a cancel arriving during
           // that window still matches this generation.
           const before = yield* jobs.currentGeneration(sessionID)
@@ -280,7 +281,7 @@ export const layer = Layer.effect(
             boundGeneration: bound?.running ? bound.generation : undefined,
           })
           return true
-        }).pipe((effect) => logLifecycle(sessionID, effect)),
+        })).pipe((effect) => logLifecycle(sessionID, effect)),
       drain: (sessionID, force, continued) =>
         Effect.gen(function* () {
           const at: SessionRunner.Position = continued
@@ -322,9 +323,14 @@ export const layer = Layer.effect(
             }
             const attempt = journal.get(sessionID)
             const recovering = outcome.type === "interrupted" && outcome.reason === `recovery:${attempt?.record.id}`
-            if (recovering && attempt?.record.phase === "held") {
-              yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" }, releaseOnCommit(sessionID))
-              return
+            if (recovering) {
+              const held = yield* inbox.serialized(sessionID, Effect.gen(function* () {
+                if (attempt?.record.phase !== "held") return false
+                yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" }, releaseOnCommit(sessionID))
+                subagentReport.hold(sessionID)
+                return true
+              }))
+              if (held) return
             }
             const settledOutcome = recovering && attempt?.record.phase === "failed"
               ? { type: "failed" as const, error: toSessionError(new Error(attempt.record.error ?? "Recovery abandoned")) }
@@ -382,8 +388,25 @@ export const layer = Layer.effect(
       active: reconcile.pipe(Effect.andThen(coordinator.active)),
       isActive: coordinator.isActive,
       periodStartSeq: subagentReport.periodStartSeq,
+      bindJob: (sessionID, generation) => Effect.gen(function* () {
+        const captured = yield* coordinator.capture(sessionID)
+        const startedSeq = yield* subagentReport.periodStartSeq(sessionID)
+        if (!captured || startedSeq === undefined) return
+        const current = yield* jobs.currentGeneration(sessionID, generation)
+        if (current?.running) subagentReport.bind(sessionID, startedSeq, current.generation)
+      }),
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
+          const captured = yield* coordinator.capture(sessionID)
+          const startedSeq = yield* subagentReport.periodStartSeq(sessionID)
+          if (captured && startedSeq !== undefined) {
+            const current = yield* jobs.currentGeneration(sessionID)
+            if (current?.running) subagentReport.bind(sessionID, startedSeq, current.generation)
+          }
+          const cancellation = yield* inbox.serialized(sessionID, Effect.gen(function* () {
+            const attempt = journal.get(sessionID)
+            const held = attempt?.record.phase === "held"
+            if (held) yield* journal.finish(attempt, "cancelled", "Recovery revoked by cancellation")
           const { interrupted, resumable } = yield* db
             .transaction(() =>
               Effect.gen(function* () {
@@ -397,10 +420,21 @@ export const layer = Layer.effect(
               }),
             )
             .pipe(Effect.orDie)
-          // An interrupted execution starts the successor when it settles. Otherwise the Session
-          // was idle, settling or already stopping: poke it so the ring is heard.
-          if (resumable) yield* coordinator.poke(sessionID)
-          return interrupted
+            if (!held) return { interrupted, resumable }
+            if (!subagentReport.isHeld(sessionID)) return { interrupted, resumable, held: attempt }
+            const outcome = { type: "interrupted" as const, reason: "user" as const }
+            const settlement = yield* subagentReport.prepare(sessionID, outcome)
+            yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
+            return { interrupted, resumable, held: attempt, delivery: settlement.deliver }
+          }))
+          if (cancellation.delivery)
+            yield* cancellation.delivery.pipe(Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }))
+          if (cancellation.held) {
+            yield* jobs.cancel(sessionID, cancellation.held.record.generation ?? undefined, { execution: "already-interrupted" })
+            yield* journal.signal(cancellation.held)
+          }
+          if (cancellation.resumable) yield* coordinator.poke(sessionID)
+          return cancellation.interrupted
         }),
       resume: (sessionID, options) => reconcile.pipe(Effect.andThen(coordinator.run(sessionID, options))),
       wake: (sessionID) => reconcile.pipe(Effect.andThen(coordinator.wake(sessionID))),
@@ -514,6 +548,7 @@ export const noop = Service.of({
     poke: () => Effect.void,
     silenceIdle: () => Effect.succeed(false),
     periodStartSeq: () => Effect.succeed(undefined),
+    bindJob: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
     recover: () => Effect.succeed(false),
