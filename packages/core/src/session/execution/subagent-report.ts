@@ -22,6 +22,7 @@ export type Period = {
   readonly startedSeq: number
   readonly boundGeneration?: number
   readonly subagentJoin?: boolean
+  readonly held?: true
 }
 
 export type Deps = {
@@ -129,10 +130,24 @@ export const make = (deps: Deps) => {
     if (period) periods.set(sessionID, { ...period, subagentJoin })
   }
 
+  const bind = (sessionID: SessionSchema.ID, startedSeq: number, generation: number) => {
+    const period = periods.get(sessionID)
+    if (period?.startedSeq !== startedSeq || period.boundGeneration !== undefined) return
+    periods.set(sessionID, { ...period, boundGeneration: generation })
+  }
+
   const clear = (sessionID: SessionSchema.ID) => {
     periods.delete(sessionID)
     held.delete(sessionID)
   }
+
+  const hold = (sessionID: SessionSchema.ID) => {
+    const period = periods.get(sessionID)
+    if (period) periods.set(sessionID, { ...period, held: true })
+  }
+
+  const isHeld = (sessionID: SessionSchema.ID) => periods.get(sessionID)?.held === true
+
   const periodStartSeq = (sessionID: SessionSchema.ID) => Effect.sync(() => periods.get(sessionID)?.startedSeq)
 
   const resolveBody = Effect.fnUntraced(function* (
@@ -411,18 +426,19 @@ export const make = (deps: Deps) => {
     // With subagent_join observed off during the drain, mark the Job settling before reading the
     // Session or touching its Location, matching the flag-off path exactly.
     const flagOffAtDrain = observedJoin === false
-    const jobState = yield* deps.jobs.prepareSubagentReport(
-      sessionID,
-      period?.boundGeneration,
-      period === undefined && outcome.type === "interrupted" && outcome.reason === "user",
-    )
-    if (jobState.mode === "foreground") {
+    const earlyJobState = flagOffAtDrain
+      ? yield* deps.jobs.prepareSubagentReport(
+          sessionID,
+          period?.boundGeneration,
+          period === undefined && outcome.type === "interrupted" && outcome.reason === "user",
+        )
+      : undefined
+    if (earlyJobState?.mode === "foreground") {
       return {
         commit: () => deps.store.release(sessionID),
         deliver: Effect.void,
       }
     }
-    const earlyJobState = flagOffAtDrain ? jobState : undefined
     const initial = yield* deps.store.get(sessionID)
     const marker = initial ? CodeModeAgents.sessionMarker(sessionID, initial.metadata) : undefined
     const liveJob = flagOffAtDrain ? false : (yield* deps.jobs.get(sessionID))?.status === "running"
@@ -580,5 +596,5 @@ export const make = (deps: Deps) => {
     return { mode: jobState.mode, commit, deliver }
   })
 
-  return { started, setJoin, clear, periodStartSeq, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
+  return { started, setJoin, bind, clear, hold, isHeld, periodStartSeq, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
 }
