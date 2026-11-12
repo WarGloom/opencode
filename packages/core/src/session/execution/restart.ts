@@ -62,7 +62,7 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic">
+type Notices = Pick<Session.Interface, "synthetic" | "report">
 
 /** The data an execute call saves: the run its snapshot and remote work are keyed by. */
 const CodeModeRunData = Schema.Struct({ runID: Schema.String })
@@ -1125,17 +1125,24 @@ export const layer = (options?: Options) =>
           )
           // Hold notice wakes until every suspended session has counted its attempt, so a woken
           // child cannot settle mid-sweep and wake its parent past that budget.
+          const noticeWake = (sessionID: SessionSchema.ID) => {
+            if (suspended.has(sessionID)) return Effect.void
+            if (!state.defer) return wake(sessionID)
+            wakes.add(sessionID)
+            return Effect.void
+          }
           const notices: Notices = {
             synthetic: (input) =>
               sessions.synthetic({ ...input, resume: false }).pipe(
-                Effect.tap(() => {
+                Effect.tap(() =>
                   // A notice that asks for no wake stays in the inbox; a torn-down or worker session is not revived.
-                  if (input.resume === false) return Effect.void
-                  if (suspended.has(input.sessionID)) return Effect.void
-                  if (!state.defer) return wake(input.sessionID)
-                  wakes.add(input.sessionID)
-                  return Effect.void
-                }),
+                  input.resume === false ? Effect.void : noticeWake(input.sessionID),
+                ),
+                Effect.uninterruptible,
+              ),
+            report: (input) =>
+              sessions.report({ ...input, resume: false }).pipe(
+                Effect.tap(() => noticeWake(input.sessionID)),
                 Effect.uninterruptible,
               ),
           }
