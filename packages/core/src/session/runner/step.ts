@@ -62,7 +62,7 @@ interface Input {
   /** Final step of the agent's step allowance: refuse other tool calls and end the turn. */
   readonly lastStep?: boolean
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
-  readonly recoverOverflow: Effect.Effect<boolean>
+  readonly recoverOverflow: Effect.Effect<boolean | SessionError.Error>
   /** Tightens learned media bounds after a media-limit or payload-too-large rejection before durable output. */
   readonly recoverMedia?: (failure: AIError, request: LLMRequest) => Effect.Effect<boolean>
   /** Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking. */
@@ -257,12 +257,13 @@ export const make = Effect.gen(function* () {
           return Outcome.TrimMedia()
         }
 
-        if (
+        const overflow =
           !recorded.outputStarted &&
           streamFailure instanceof AIError &&
-          (streamFailure.reason._tag === "ContextOverflow" || streamFailure.reason._tag === "PayloadTooLarge") &&
-          (yield* restore(input.recoverOverflow))
-        ) {
+          (streamFailure.reason._tag === "ContextOverflow" || streamFailure.reason._tag === "PayloadTooLarge")
+            ? yield* restore(input.recoverOverflow)
+            : false
+        if (overflow === true || typeof overflow === "object") {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,
             model: input.model.ref,
@@ -302,7 +303,9 @@ export const make = Effect.gen(function* () {
           : undefined
         const llmFailure =
           (streamFailure instanceof AIError ? streamFailure : undefined) ?? unknownFinish ?? contentFilterFailure
+        const overflowError = typeof overflow === "object" ? overflow : undefined
         const llmError =
+          overflowError ??
           contentFiltered ??
           (llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined) ??
           // The publisher dies on an invariant violation in provider data, such as a repeated tool call id.
@@ -406,6 +409,7 @@ export const make = Effect.gen(function* () {
         if (llmError && retry?.retry && tools.interactions.length === 0 && !tools.interrupted)
           return Outcome.Retry({ error: llmError, decision: retry, freshAssistant: true })
 
+        if (overflowError) return yield* new StepFailedError({ error: overflowError })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
         if (tools.interactions.length > 0) {
           // A user rejection still stops the session if a sibling was cancelled by a reload.
