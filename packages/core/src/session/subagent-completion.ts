@@ -13,7 +13,7 @@ export type RunningBackgroundItem = SessionBackground.OutstandingItem
 
 /** A Session handle narrow enough for both Session.Service and SessionExecution to deliver a report. */
 export interface SyntheticSession<E = never> {
-  readonly synthetic: (input: {
+  readonly report: (input: {
     readonly id?: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly text: string
@@ -76,7 +76,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
       : input.status === "error"
         ? (input.error ?? "Subagent failed")
         : (input.output ?? input.error ?? "Subagent cancelled")
-  yield* sessions.synthetic({
+  yield* sessions.report({
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
     description: recovery.description,

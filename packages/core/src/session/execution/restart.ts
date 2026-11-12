@@ -68,7 +68,7 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic">
+type Notices = Pick<Session.Interface, "synthetic" | "report">
 
 /** The data an execute call saves: the run its snapshot and remote work are keyed by. */
 const CodeModeRunData = Schema.Struct({ runID: Schema.String })
@@ -1182,13 +1182,18 @@ export const layer = (options?: Options) =>
           const deferredPoke = (sessionID: SessionSchema.ID) => (state.defer ? Effect.void : execution.poke(sessionID))
           // Phase 2: notices ring doorbells in SQLite as they are admitted; pokes wait for Phase 4,
           // so a reattached tool finishing mid-sweep cannot start its owner before its resume was counted.
+          const synthetic = SessionSynthetic.make(store, inbox, deferredPoke)
           const notices: Notices = {
-            synthetic: SessionSynthetic.make(store, inbox, deferredPoke),
+            synthetic: (input) => synthetic(input),
+            report: (input) => synthetic(input, "subagent-report"),
           }
           // A plugin drives and recovers the children it admitted, so the host gives up their claims.
           yield* Effect.forEach(owned, (sessionID) => store.release(sessionID), { discard: true })
           // Reports settled before the crash still reach an abandoned parent's inbox, without waking it.
-          const quiet: Notices = { synthetic: (input) => notices.synthetic({ ...input, resume: false }) }
+          const quiet: Notices = {
+            synthetic: (input) => notices.synthetic({ ...input, resume: false }),
+            report: (input) => notices.report({ ...input, resume: false }),
+          }
           yield* Effect.gen(function* () {
             const recoverable = Effect.fnUntraced(function* (background: Job.Background) {
               return (yield* jobs.get(background.id))?.status !== "running"

@@ -17,7 +17,7 @@ const recovery = {
   description: "Deliver report",
 }
 
-type SyntheticInput = Parameters<SubagentCompletion.SyntheticSession["synthetic"]>[0]
+type SyntheticInput = Parameters<SubagentCompletion.SyntheticSession["report"]>[0]
 
 describe("SubagentCompletion", () => {
   it.effect("joins texts of several assistant messages with a blank line and returns NO_TEXT when empty", () =>
@@ -83,7 +83,7 @@ describe("SubagentCompletion", () => {
       const sent: SyntheticInput[] = []
       const completed: SessionMessage.ID[] = []
       const sessions: SubagentCompletion.SyntheticSession = {
-        synthetic: (input) =>
+        report: (input) =>
           Effect.sync(() => {
             sent.push(input)
             return input
@@ -138,7 +138,7 @@ describe("SubagentCompletion", () => {
       const notificationID = SessionMessage.ID.create()
       const sent: SyntheticInput[] = []
       const sessions: SubagentCompletion.SyntheticSession = {
-        synthetic: (input) =>
+        report: (input) =>
           Effect.sync(() => {
             sent.push(input)
             return input
