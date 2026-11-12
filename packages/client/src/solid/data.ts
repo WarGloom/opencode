@@ -352,9 +352,12 @@ function createSync() {
     return entry.promise
   }
   return {
-    run(key: string, load: () => Promise<void>) {
+    run(key: string, load: () => Promise<void>, onCacheHit?: () => void) {
       const active = state.get(key)
-      if (active === true) return Promise.resolve()
+      if (active === true) {
+        onCacheHit?.()
+        return Promise.resolve()
+      }
       if (!active) return start(key, load)
       if (!active.invalidated) return active.promise
       return start(key, load, active.promise)
@@ -857,7 +860,7 @@ export function createData(config: CreateDataInput) {
     )
   }
 
-  function syncMessages(sessionID: string, read: (live: MessageRead) => Promise<void>) {
+  function syncMessages(sessionID: string, read: (live: MessageRead) => Promise<void>, onCacheHit?: () => void) {
     return sync.run(`session.message:${sessionID}`, async () => {
       const live: MessageRead = { rows: new Map(), parts: new Map() }
       messageReads.set(sessionID, live)
@@ -866,7 +869,7 @@ export function createData(config: CreateDataInput) {
       } finally {
         if (messageReads.get(sessionID) === live) messageReads.delete(sessionID)
       }
-    })
+    }, onCacheHit)
   }
 
   function clearTranscript(sessionID: string) {
@@ -2343,7 +2346,7 @@ export function createData(config: CreateDataInput) {
             ),
           )
         },
-        sync(sessionID: string) {
+        sync(sessionID: string, onCacheHit?: () => void) {
           return syncMessages(sessionID, async (live) => {
             // The loaded messages that are where the server has them, oldest first. An input's row sits where it was
             // admitted until its delivery moves it, so it is not history.
@@ -2481,7 +2484,7 @@ export function createData(config: CreateDataInput) {
               // Kept pages keep the cursor to the page before them.
               if (!kept) setStore("session", "messageCursor", sessionID, pages.at(-1)?.cursor.next ?? undefined)
             })
-          })
+          }, onCacheHit)
         },
         more(sessionID: string) {
           return store.session.messageCursor[sessionID] !== undefined
