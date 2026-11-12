@@ -68,7 +68,7 @@ interface Input {
   /** A tool whose successful call ends this turn without another model step. */
   readonly endsTurnTool?: string
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
-  readonly recoverOverflow: Effect.Effect<boolean>
+  readonly recoverOverflow: Effect.Effect<boolean | SessionError.Error>
   /** Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking. */
   readonly recoverSignature: Effect.Effect<boolean>
 }
@@ -230,12 +230,13 @@ export const make = Effect.gen(function* () {
         )
           return yield* Effect.interrupt
 
-        if (
+        const overflow =
           !publisher.record().outputStarted &&
           streamFailure instanceof AIError &&
-          streamFailure.details.kind === "context-overflow" &&
-          (yield* restore(input.recoverOverflow))
-        ) {
+          streamFailure.details.kind === "context-overflow"
+            ? yield* restore(input.recoverOverflow)
+            : false
+        if (overflow === true || typeof overflow === "object") {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,
             model: input.model.ref,
@@ -276,7 +277,9 @@ export const make = Effect.gen(function* () {
           : undefined
         const llmFailure =
           (streamFailure instanceof AIError ? streamFailure : undefined) ?? unknownFinish ?? contentFilterFailure
+        const overflowError = typeof overflow === "object" ? overflow : undefined
         const llmError =
+          overflowError ??
           contentFiltered ??
           (llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined) ??
           // The publisher dies on an invariant violation in provider data, such as a repeated tool call id.
@@ -380,6 +383,7 @@ export const make = Effect.gen(function* () {
         if (llmError && retry?.retry && tools.declines.length === 0 && !tools.interrupted)
           return Outcome.Retry({ error: llmError, decision: retry, freshAssistant: true })
 
+        if (overflowError) return yield* new StepFailedError({ error: overflowError })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
         if (tools.declines.length > 0) {
           if (input.isLocationClosed()) return Outcome.Completed({ needsContinuation: true })
