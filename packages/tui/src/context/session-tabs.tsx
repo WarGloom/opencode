@@ -179,15 +179,15 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
             ? ("question" as const)
             : (false as const),
         // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
-        // An input admitted before the latest idle was left behind by a run that settled without it (e.g. one that
-        // failed before promotion), so nothing is working on it.
-        busy: members.some((id) => {
-          if (data.session.status(id) === "running") return true
-          const idle = data.session.get(id)?.time.idle
-          return data.session.pending
-            .list(id)
-            .some((item) => item.type !== "synthetic" && (idle === undefined || item.time.created > idle))
-        }),
+        // Descendant prompts can stay parked after their execution ends, and a root input admitted before the latest idle
+        // was left behind by a run that settled without it (e.g. one that failed before promotion).
+        busy:
+          members.some((id) => data.session.status(id) === "running") ||
+          data.session.pending.list(session).some((item) => {
+            if (item.type === "synthetic") return false
+            const idle = data.session.get(session)?.time.idle
+            return idle === undefined || item.time.created > idle
+          }),
         renaming: data.session.title.pending(session),
       }
     }
