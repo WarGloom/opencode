@@ -4,14 +4,16 @@ import { isRecord } from "./record.js"
 
 const decodeJson = Schema.decodeUnknownOption(Json)
 
-// Google/Vertex streaming endpoints (e.g. `:streamRawPredict`) wrap `{ error }` in a one-element array.
+export const providerPayload = (value: unknown) =>
+  typeof value === "string" ? Option.getOrElse(decodeJson(value), () => value) : value
+
 const decodeWrappedError = Schema.decodeUnknownOption(
   Schema.Tuple([Schema.Struct({ error: Schema.Record(Schema.String, Schema.Unknown) })]),
 )
 
 /** Error codes a provider error body carries, in their original case. */
 export function providerCodes(value: unknown) {
-  const decoded = typeof value === "string" ? Option.getOrUndefined(decodeJson(value)) : value
+  const decoded = providerPayload(value)
   const root: Record<string, unknown> | undefined = isRecord(decoded)
     ? decoded
     : Option.getOrUndefined(decodeWrappedError(decoded))?.[0]
