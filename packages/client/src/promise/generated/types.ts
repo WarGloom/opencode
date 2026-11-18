@@ -3777,7 +3777,7 @@ export type AgentGetOutput = { location: LocationPublicRef; data: AgentInfo }
 
 export type PluginListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
-export type PluginListOutput = { location: LocationPublicRef; data: Array<PluginInfo> }
+export type PluginListOutput = { location: LocationPublicRef; data: Array<PluginInfo>; ready: boolean }
 
 export type PluginGuiInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
