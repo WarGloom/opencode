@@ -62,7 +62,7 @@ const isRpcType = (type: string): type is RpcEvent["type"] => type.startsWith("r
 const isRpcEvent = (event: Event.Payload): event is RpcEvent => isRpcType(event.type)
 const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent | RpcEvent =>
   EventManifest.isServer(event) || isRpcEvent(event)
-export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin: Pick<Interface, "list">) {
+export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin: Pick<Interface, "list" | "ready">) {
   const app = yield* App.Service
   const agents = yield* Agent.Service
   const artifacts = yield* Artifact.Service
@@ -613,7 +613,11 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         ),
     },
     plugin: {
-      list: () => response(plugin.list()),
+      list: () =>
+        Effect.gen(function* () {
+          const current = yield* response(plugin.list())
+          return { ...current, ready: yield* plugin.ready }
+        }),
     },
     reference: {
       list: () => response(reference.list()),
@@ -841,7 +845,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   })
 })
 
-export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interface, "list">, pluginID: string) {
+export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interface, "list" | "ready">, pluginID: string) {
   return (yield* makeFactory(plugin))(pluginID)
 })
 
