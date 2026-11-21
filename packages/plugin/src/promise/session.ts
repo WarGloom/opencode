@@ -1,3 +1,4 @@
+import type { Tool } from "@opencode/schema/tool"
 import type { ExperimentalSessionApi, SessionApi } from "@opencode/client/promise/api"
 import type { GenerationOptionsFields, SystemPart } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
@@ -248,7 +249,17 @@ export interface SessionCompactionContinue {
   enabled: boolean
 }
 
+export interface NativeSubagentAdmitted {
+  readonly parentSessionID: Session.ID
+  readonly childSessionID: Session.ID
+  readonly messageID: SessionMessage.ID
+  readonly toolCallID: Tool.CallID
+  readonly agent: Agent.ID
+  readonly model?: Model.Ref
+}
+
 export interface SessionHooks {
+  readonly "experimental.subagent.admitted": NativeSubagentAdmitted
   readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
   readonly context: SessionContext
@@ -288,6 +299,7 @@ export type SessionDomain = Pick<
   | "form"
 > &
   Pick<ExperimentalSessionApi, "wait" | "instructions"> & {
+    readonly supportsNativeSubagentAdmission: true
     readonly hook: <Name extends keyof SessionHooks>(name: Name, callback: (event: SessionHooks[Name]) => void | Promise<void>, options?: SessionHookOptions<Name>) => Promise<Registration>
   }
 
