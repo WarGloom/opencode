@@ -209,7 +209,7 @@ export const Plugin = define({
             })
             continue
           }
-          skills.push(parsed.skill)
+          skills.push({ ...parsed.skill, path: AbsolutePath.make(resolved) })
         }
       }
       yield* Effect.logDebug("skill source loaded", {
@@ -231,16 +231,16 @@ export const Plugin = define({
           loaded.sources = next
         }
         loaded.complete = true
-        const skills = new Map<Skill.ID, Skill.Info>()
+        const skills: Skill.Info[] = []
         const current = loaded.sources
         yield* sources.sync(
           Effect.gen(function* () {
             for (const source of current) {
-              for (const skill of yield* load(source)) skills.set(skill.id, skill)
+              skills.push(...(yield* load(source)))
             }
           }),
         )
-        loaded.skills = Array.from(skills.values())
+        loaded.skills = SkillFile.preferLater(skills)
         if (file) {
           yield* Effect.logInfo("skills rescanned", {
             file,
@@ -264,7 +264,7 @@ export const Plugin = define({
     )
     yield* refresh()
     yield* ctx.skill.transform((editor) => {
-      for (const skill of loaded.skills) editor.add(skill)
+      SkillFile.register(editor, loaded.skills)
     })
   }),
 })
@@ -284,7 +284,7 @@ export const CompatibilityPlugin = define({
       function* () {
         const roots = yield* compatibility()
         const directories = [...roots.claude, ...roots.agents].map((root) => path.join(root, "skills"))
-        const loaded = new Map<Skill.ID, Skill.Info>()
+        const loaded: Skill.Info[] = []
         yield* sources.sync(
           Effect.gen(function* () {
             for (const directory of directories) {
@@ -295,12 +295,15 @@ export const CompatibilityPlugin = define({
                 const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
                 if (!content) continue
                 const parsed = SkillFile.parse(resolved, filepath, content)
-                if (parsed._tag === "Parsed") loaded.set(parsed.skill.id, parsed.skill)
+                if (parsed._tag === "Parsed") {
+                  const canonical = yield* fs.realPath(filepath).pipe(Effect.orElseSucceed(() => filepath))
+                  loaded.push({ ...parsed.skill, path: AbsolutePath.make(canonical) })
+                }
               }
             }
           }),
         )
-        skills.splice(0, skills.length, ...loaded.values())
+        skills.splice(0, skills.length, ...SkillFile.preferLater(loaded))
       },
       (effect) => sources.serialized(effect),
     )
@@ -315,7 +318,7 @@ export const CompatibilityPlugin = define({
     )
     yield* refresh()
     yield* ctx.skill.transform((editor) => {
-      for (const skill of skills) editor.add(skill)
+      SkillFile.register(editor, skills)
     })
   }),
 })

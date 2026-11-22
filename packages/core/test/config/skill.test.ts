@@ -175,6 +175,43 @@ metadata:
 })
 
 describe("ConfigSkillPlugin.Plugin", () => {
+  it.live("skips hidden copies and keeps the later source for one frontmatter name", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const first = path.join(tmp.path, "first")
+          const second = path.join(tmp.path, "second")
+          yield* Effect.promise(async () => {
+            const paths = [
+              [first, "different-folder", "First"],
+              [path.join(second, "synced", "account"), "review", "Live"],
+              [path.join(second, ".trash"), "review", "Trash"],
+              [path.join(second, ".staging", "x", ".replaced-y"), "review", "Staging"],
+            ] as const
+            for (const [root, folder, description] of paths) {
+              const skill = path.join(root, folder)
+              await fs.mkdir(skill, { recursive: true })
+              await fs.writeFile(
+                path.join(skill, "SKILL.md"),
+                "---\nname: review\ndescription: " + description + "\n---\nReview",
+              )
+            }
+            const staging = path.join(second, ".staging", "x", ".replaced-y", "review")
+            await fs.symlink(
+              staging,
+              path.join(second, "visible-alias"),
+              process.platform === "win32" ? "junction" : undefined,
+            )
+            const live = path.join(second, "synced", "account", "review")
+            await fs.symlink(live, path.join(second, "review"), process.platform === "win32" ? "junction" : undefined)
+          })
+          const skills = yield* start([first, second], tmp.path)
+          expect(yield* skills.list()).toMatchObject([{ id: "review", name: "review", description: "Live" }])
+        }),
+      ),
+    ),
+  )
+
   it.live("maps config entry types to skill directories", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) =>
