@@ -62,7 +62,11 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic" | "report">
+type Notices = Pick<Session.Interface, "synthetic"> & {
+  report: (
+    input: Parameters<Session.Interface["report"]>[0] & { grouped?: boolean },
+  ) => ReturnType<Session.Interface["report"]>
+}
 
 /** The data an execute call saves: the run its snapshot and remote work are keyed by. */
 const CodeModeRunData = Schema.Struct({ runID: Schema.String })
@@ -1018,9 +1022,11 @@ export const layer = (options?: Options) =>
 
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
-          const owned = new Set((yield* admissions.list())
-            .filter((entry) => entry.status === "accepted" || entry.status === "running")
-            .map((entry) => entry.childSessionID))
+          const owned = new Set(
+            (yield* admissions.list())
+              .filter((entry) => entry.status === "accepted" || entry.status === "running")
+              .map((entry) => entry.childSessionID),
+          )
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
           // Dead Code Mode workers (closed or orphaned unclosed workers with no surviving script) and their
@@ -1142,7 +1148,7 @@ export const layer = (options?: Options) =>
               ),
             report: (input) =>
               sessions.report({ ...input, resume: false }).pipe(
-                Effect.tap(() => noticeWake(input.sessionID)),
+                Effect.tap(() => (input.grouped && input.resume === false ? Effect.void : noticeWake(input.sessionID))),
                 Effect.uninterruptible,
               ),
           }

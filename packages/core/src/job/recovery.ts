@@ -5,6 +5,10 @@ import { Schema } from "effect"
 import { Environment } from "../environment/index.js"
 import { SessionMessage } from "../session/message.js"
 import { SessionSchema } from "../session/schema.js"
+import {
+  Name as CompletionGroupName,
+  Reference as CompletionGroupReference,
+} from "../session/subagent-completion-group.js"
 
 const Shell = Schema.Struct({
   kind: Schema.Literal("shell"),
@@ -66,6 +70,8 @@ export const RecoverySchema = Schema.Union([
     admissionID: Schema.optionalKey(Schema.String),
     generation: Schema.optionalKey(Schema.String),
     completion: Schema.optionalKey(Schema.Literals(["parent", "none"])),
+    completionGroup: Schema.optionalKey(CompletionGroupName),
+    completionMember: Schema.optionalKey(CompletionGroupReference),
   }),
 ])
 
