@@ -213,7 +213,7 @@ export const make = (deps: Deps) => {
       if (info?.status === "running") yield* deps.jobs.unhold(report.recovery.childSessionID)
     })
     yield* Effect.gen(function* () {
-      const delivered = yield* SubagentCompletion.deliver(
+      const shouldWake = yield* SubagentCompletion.deliver(
         {
           report: (notice) =>
             deps.inbox.admit({
@@ -235,7 +235,6 @@ export const make = (deps: Deps) => {
         report,
         { join },
       ).pipe(
-        Effect.as(true),
         // Retain the outbox row: the conflict proves the notification ID is already
         // owned elsewhere, so deleting it would lose the report without admitting anything.
         Effect.catchTag("SessionInbox.LifecycleConflict", (conflict) =>
@@ -258,7 +257,7 @@ export const make = (deps: Deps) => {
           ),
         ),
       )
-      if (!delivered) return
+      if (!shouldWake) return
       const parent = yield* deps.store.get(parentID)
       if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* wake(parentID)
     }).pipe(Effect.ensuring(unhold))
