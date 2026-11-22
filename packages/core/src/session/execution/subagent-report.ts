@@ -180,7 +180,7 @@ export const make = (deps: Deps) => {
       if (info?.status === "running") yield* deps.jobs.unhold(report.recovery.childSessionID)
     })
     yield* Effect.gen(function* () {
-      const delivered = yield* SubagentCompletion.deliver(
+      const shouldWake = yield* SubagentCompletion.deliver(
         {
           report: (notice) =>
             deps.inbox.admit({
@@ -196,13 +196,12 @@ export const make = (deps: Deps) => {
                 }),
                 delivery: "steer",
               },
-              wake: true,
+              wake: notice.resume !== false,
             }),
         },
         deps.jobs,
         report,
       ).pipe(
-        Effect.as(true),
         // Retain the outbox row: the conflict proves the notification ID is already
         // owned elsewhere, so deleting it would lose the report without admitting anything.
         Effect.catchTag("SessionInbox.LifecycleConflict", (conflict) =>
@@ -230,7 +229,7 @@ export const make = (deps: Deps) => {
             ),
         ),
       )
-      if (!delivered) return
+      if (!shouldWake) return
       // Stateless: a stop that raced the admission silenced the doorbell, so this cannot revive the
       // parent, busy or idle. A reverted parent's doorbell stays muted until the revert clears.
       const parent = yield* deps.store.get(parentID)
@@ -275,7 +274,12 @@ export const make = (deps: Deps) => {
       const resolved =
         options.outcome === "cancelled"
           ? ({ status: "cancelled" as const, body: "Subagent cancelled" } as const)
-          : yield* resolveBody(sessionID, record.outcome, record.startedSeq, jobState.mode)
+          : yield* resolveBody(
+              sessionID,
+              record.outcome,
+              record.startedSeq,
+              jobState.mode === "background" ? "background" : "none",
+            )
       if (!resolved) {
         held.delete(sessionID)
         if (jobState.mode === "background") yield* deps.jobs.completeBackground(jobState.notificationID)
@@ -506,7 +510,14 @@ export const make = (deps: Deps) => {
           }
           return
         }
-        const resolved = yield* resolveBody(sessionID, outcome, cursor, jobState.mode)
+        const member =
+          jobState.mode === "none" ? yield* deps.jobs.completionMember(child.parentID, child.id) : undefined
+        const resolved = yield* resolveBody(
+          sessionID,
+          outcome,
+          cursor,
+          member ? "background" : jobState.mode === "background" ? "background" : "none",
+        )
         if (!resolved) return
         const recovery =
           jobState.mode === "background"
@@ -517,6 +528,7 @@ export const make = (deps: Deps) => {
                 childSessionID: child.id,
                 agent: child.agent ?? "subagent",
                 description: child.title ?? "Subagent",
+                ...(member ? { completionMember: member } : {}),
               }
         const report = buildReport(jobState, recovery, resolved)
         yield* deps.jobs.recordSubagentReport(report)
@@ -535,5 +547,17 @@ export const make = (deps: Deps) => {
     return { mode: jobState.mode, commit, deliver }
   })
 
-  return { started, bind, clear, hold, isHeld, periodStartSeq, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
+  return {
+    started,
+    bind,
+    clear,
+    hold,
+    isHeld,
+    periodStartSeq,
+    prepare,
+    recheck,
+    recheckAll,
+    restoreHeld,
+    cancelIdle,
+  }
 }

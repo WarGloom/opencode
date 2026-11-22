@@ -387,13 +387,30 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
             () =>
               Effect.gen(function* () {
                 if (input.authority && !(yield* input.authority)) return undefined
-                const boundary = yield* continuationBoundary(db, input.sessionID, input.boundaryID, input.outcomes ?? ["failed"])
+                const boundary = yield* continuationBoundary(
+                  db,
+                  input.sessionID,
+                  input.boundaryID,
+                  input.outcomes ?? ["failed"],
+                )
                 if (boundary === undefined) return undefined
                 if (input.pending === "prior-reports") {
-                  const pending = yield* db.select().from(SessionInboxTable)
-                    .where(eq(SessionInboxTable.session_id, input.sessionID)).all().pipe(Effect.orDie)
-                  if (pending.some((row) => row.type !== "synthetic" || row.delivery !== "steer" ||
-                    row.enqueued_seq >= boundary || decodeSynthetic(row.payload).origin !== "subagent-report")) return undefined
+                  const pending = yield* db
+                    .select()
+                    .from(SessionInboxTable)
+                    .where(eq(SessionInboxTable.session_id, input.sessionID))
+                    .all()
+                    .pipe(Effect.orDie)
+                  if (
+                    pending.some(
+                      (row) =>
+                        row.type !== "synthetic" ||
+                        row.delivery !== "steer" ||
+                        row.enqueued_seq >= boundary ||
+                        decodeSynthetic(row.payload).origin !== "subagent-report",
+                    )
+                  )
+                    return undefined
                 } else if (yield* has(db, input.sessionID, "input")) return undefined
                 const session = yield* db
                   .select({ model: SessionTable.model, revert: SessionTable.revert })
@@ -436,7 +453,8 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
         ] as const
         const publish: Effect.Effect<void> =
           input.model && !sameModel(input.model, captured.previous)
-            ? bus.publishAll([
+            ? bus
+                .publishAll([
                   [
                     SessionEvent.ModelSelected,
                     { sessionID: input.sessionID, model: input.model, previous: captured.previous },
@@ -451,7 +469,9 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
           Effect.as("admitted" as const),
           Effect.catchDefect((defect) => {
             if (!(defect instanceof Bus.StaleAggregateError)) return Effect.die(defect)
-            return reconcile(request).pipe(Effect.map((existing) => (existing ? ("duplicate" as const) : ("stale" as const))))
+            return reconcile(request).pipe(
+              Effect.map((existing) => (existing ? ("duplicate" as const) : ("stale" as const))),
+            )
           }),
         )
       }),
@@ -770,6 +790,7 @@ export type Prompt = {
   readonly id: SessionMessage.ID
   readonly type: "user" | "synthetic"
   readonly delivery: Delivery
+  readonly completion?: { readonly group: string; readonly order: number }
 }
 
 /** A pending control the runner handles itself; only a move's payload is read. */
@@ -809,7 +830,7 @@ export function plan(pending: ReadonlyArray<Promotion>, reach: Reach): Boundary 
   // compact before promoting even earlier steers so their text stays verbatim after the checkpoint,
   // not inside its summary.
   if (control && (prompts.length === 0 || control.type === "compaction")) return { _tag: "Control", item: control }
-  if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: prompts }
+  if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: orderCompletionReports(prompts) }
   const queued = pending.find((item) => item.delivery === "queue")
   if (!queued) return { _tag: "Empty" }
   if (isPrompt(queued)) return reach === "input" ? { _tag: "Promote", items: [queued] } : { _tag: "Parked" }
@@ -822,6 +843,24 @@ export const drainable = (boundary: Boundary) => boundary._tag === "Control" || 
 /** The item this boundary handles first, if any. */
 export const head = (boundary: Boundary): Promotion | undefined =>
   boundary._tag === "Control" ? boundary.item : boundary._tag === "Promote" ? boundary.items[0] : undefined
+
+/** Replace only each group's slots in the selected batch; never move reports across an inbox control. */
+function orderCompletionReports(prompts: Array.NonEmptyReadonlyArray<Prompt>): Array.NonEmptyReadonlyArray<Prompt> {
+  const groups = new Map<string, { index: number; order: number; prompt: Prompt }[]>()
+  for (const [index, prompt] of prompts.entries()) {
+    if (!prompt.completion) continue
+    const group = groups.get(prompt.completion.group) ?? []
+    group.push({ index, order: prompt.completion.order, prompt })
+    groups.set(prompt.completion.group, group)
+  }
+  if (groups.size === 0) return prompts
+  const sorted: [Prompt, ...Prompt[]] = [...prompts]
+  for (const group of groups.values()) {
+    const ordered = group.toSorted((a, b) => a.order - b.order)
+    for (const [i, item] of group.entries()) sorted[item.index] = ordered[i].prompt
+  }
+  return sorted
+}
 
 const kind = (type: Item["type"]): "prompt" | "control" => {
   switch (type) {
@@ -912,10 +951,7 @@ const hasPreparedChild = (db: DatabaseService, sessionID: SessionSchema.ID) =>
     .select({ id: SessionChildPreparationTable.admission_id })
     .from(SessionChildPreparationTable)
     .where(
-      and(
-        eq(SessionChildPreparationTable.session_id, sessionID),
-        eq(SessionChildPreparationTable.status, "prepared"),
-      ),
+      and(eq(SessionChildPreparationTable.session_id, sessionID), eq(SessionChildPreparationTable.status, "prepared")),
     )
     .limit(1)
     .get()
@@ -996,5 +1032,14 @@ const promotion = (
 ): Promotion => {
   if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
   if (row.type === "compaction") return { id: row.id, type: "compaction", delivery: row.delivery }
+  if (row.type === "synthetic" && row.delivery === "steer") {
+    const payload = decodeSynthetic(row.payload)
+    if (payload.origin === "subagent-report") {
+      const group = payload.metadata?.completionGroup
+      const order = payload.metadata?.completionOrder
+      if (typeof group === "string" && typeof order === "number")
+        return { id: row.id, type: row.type, delivery: row.delivery, completion: { group, order } }
+    }
+  }
   return { id: row.id, type: row.type, delivery: row.delivery }
 }
