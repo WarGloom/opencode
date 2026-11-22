@@ -19,6 +19,8 @@ export interface SyntheticSession<E = never> {
     readonly text: string
     readonly description?: string
     readonly metadata?: SessionSchema.Metadata
+    readonly resume?: boolean
+    readonly grouped?: boolean
   }) => Effect.Effect<unknown, E>
 }
 
@@ -66,16 +68,17 @@ export function line(item: RunningBackgroundItem, owner: SessionSchema.ID) {
 
 export const deliver = Effect.fnUntraced(function* <E>(
   sessions: SyntheticSession<E>,
-  jobs: Pick<Job.Interface, "completeBackground">,
+  jobs: Pick<Job.Interface, "completeBackground"> &
+    Partial<Pick<Job.Interface, "finishCompletionMember" | "completionMember">>,
   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
     recovery: Extract<Job.Recovery, { kind: "subagent" }>
   },
 ) {
-  if (input.status === "running") return
+  if (input.status === "running") return false
   const recovery = input.recovery
   if (recovery.completion === "none") {
     if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
-    return
+    return false
   }
   const body =
     input.status === "completed"
@@ -83,15 +86,36 @@ export const deliver = Effect.fnUntraced(function* <E>(
       : input.status === "error"
         ? (input.error ?? "Subagent failed")
         : (input.output ?? input.error ?? "Subagent cancelled")
-  yield* sessions.report({
+  const run = recovery.completionMember?.run ?? input.notificationID
+  const group =
+    (run && jobs.completionMember
+      ? yield* jobs.completionMember(recovery.parentSessionID, recovery.childSessionID, run)
+      : undefined) ?? recovery.completionMember
+  const notice = {
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
     description: recovery.description,
+    ...(group ? { resume: false, grouped: true } : {}),
     text: BackgroundResult.render(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${input.status}" description="${recovery.description}"`,
       body,
     ),
-    metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
-  })
+    metadata: {
+      source: "subagent",
+      childID: recovery.childSessionID,
+      agent: recovery.agent,
+      state: input.status,
+      ...(group && !group.bypass
+        ? { completionGroup: group.name, completionOrder: group.order }
+        : {}),
+    },
+  }
+  yield* sessions.report(notice)
+  const wake =
+    !group ||
+    (yield* jobs.finishCompletionMember?.(recovery.parentSessionID, group, input.status !== "completed") ??
+      Effect.succeed(true))
+  if (wake && group) yield* sessions.report({ ...notice, resume: true })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
+  return wake
 })
