@@ -382,7 +382,7 @@ const layer = Layer.effect(
                 hook: prepared.retry,
                 retry: proposed,
                 switchModel: (model, isOpen) =>
-                  SessionInbox.serialized(
+                  inbox.serialized(
                     sessionID,
                     Effect.uninterruptible(
                       Effect.gen(function* () {
