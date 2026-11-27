@@ -119,15 +119,17 @@ export const make = Effect.fnUntraced(function* (
         yield* progress.withPermit(Deferred.succeed(detached, undefined))
         yield* Effect.gen(function* () {
           const { info } = yield* jobs.wait({ id })
-          // Session removal or worker teardown cancels the job and removes its outbox row.
-          if (!info || info.status === "cancelled") return
-          if (CodeModeAgents.isStopping(sessionID) || (worker && !CodeModeAgents.isOpenWorker(sessionID))) {
+          if (!info) return
+          // Session removal owns cleanup. An explicit caller cancel still needs a notice.
+          const callerCancelled = info.status === "cancelled" && (yield* jobs.isCancelled(id))
+          if (info.status === "cancelled" && info.error === undefined && !callerCancelled) return
+          if ((CodeModeAgents.isStopping(sessionID) || (worker && !CodeModeAgents.isOpenWorker(sessionID))) && !callerCancelled) {
             yield* jobs.completeBackground(notificationID)
             return
           }
           // Synthetic messages carry text. Keep the script's file results accessible without putting base64 in its inbox.
-          const exit = yield* Deferred.await(result).pipe(Effect.exit)
-          const files = Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
+          const exit = info.status === "cancelled" ? undefined : yield* Deferred.await(result).pipe(Effect.exit)
+          const files = exit && Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
           const paths = yield* Effect.forEach(files, (file) => {
             const prefix = `data:${file.mime};base64,`
             if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
