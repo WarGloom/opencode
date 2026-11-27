@@ -150,19 +150,21 @@ const deliver = (input: {
   deliveries.set(input.sessionID, active)
   return Effect.gen(function* () {
     const { info } = yield* input.jobs.wait({ id: input.id })
+    if (!info) return
     // Session removal or worker teardown cancels the job and removes its outbox row. A quiet cancel maps its info to
-    // none; a caller cancel is reported here like any other outcome, while a teardown cancel stays silent so it does
-    // not wake the session it interrupted.
-    if (!info || (info.status === "cancelled" && !(yield* input.jobs.isCancelled(input.id)))) return
+    // none; a caller cancel, or a cancel that carries an error, is reported here like any other outcome, while a
+    // teardown cancel stays silent so it does not wake the session it interrupted.
+    const callerCancelled = info.status === "cancelled" && (yield* input.jobs.isCancelled(input.id))
+    if (info.status === "cancelled" && info.error === undefined && !callerCancelled) return
     const closed =
       input.closed === undefined ? input.worker && !CodeModeAgents.isOpenWorker(input.sessionID) : yield* input.closed
-    if (CodeModeAgents.isStopping(input.sessionID) || closed) {
+    if ((CodeModeAgents.isStopping(input.sessionID) || closed) && !callerCancelled) {
       yield* input.jobs.completeBackground(input.notificationID)
       return
     }
     // Synthetic messages carry text. Keep the script's file results accessible without putting base64 in its inbox.
-    const exit = yield* Deferred.await(input.result).pipe(Effect.exit)
-    const files = Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
+    const exit = info.status === "cancelled" ? undefined : yield* Deferred.await(input.result).pipe(Effect.exit)
+    const files = exit && Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
     const paths = yield* Effect.forEach(files, (file) => {
       const prefix = `data:${file.mime};base64,`
       if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
