@@ -164,16 +164,36 @@ const deliver = (input: {
   deliveries.set(input.sessionID, active)
   return Effect.gen(function* () {
     const { info } = yield* input.jobs.wait({ id: input.id })
+    if (!info) return
     // Session removal or worker teardown cancels the job and removes its outbox row. A quiet cancel maps its info to
-    // none; a caller cancel is reported here like any other outcome, while a teardown cancel stays silent so it does
-    // not wake the session it interrupted.
-    if (!info || (info.status === "cancelled" && !(yield* input.jobs.isCancelled(input.id)))) return
-    // Teardown or `wait` already returning this result inline skips the notice.
-    if (CodeModeAgents.isStopping(input.sessionID) || (yield* input.closed) || !(yield* input.jobs.deliver(input.id))) {
+    // none; a caller cancel, or a cancel that carries an error, is reported here like any other outcome, while a
+    // teardown cancel stays silent so it does not wake the session it interrupted.
+    const callerCancelled = info.status === "cancelled" && (yield* input.jobs.isCancelled(input.id))
+    if (info.status === "cancelled" && info.error === undefined && !callerCancelled) return
+    const closed = yield* input.closed
+    if (
+      ((CodeModeAgents.isStopping(input.sessionID) || closed) && !callerCancelled) ||
+      !(yield* input.jobs.deliver(input.id))
+    ) {
       yield* input.jobs.completeBackground(input.notificationID)
       return
     }
-    const message = notice(info)
+    // Synthetic messages carry text. Keep the script's file results accessible without putting base64 in its inbox.
+    const exit = info.status === "cancelled" ? undefined : yield* Deferred.await(input.result).pipe(Effect.exit)
+    const files = exit && Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
+    const paths = yield* Effect.forEach(files, (file) => {
+      const prefix = `data:${file.mime};base64,`
+      if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
+      const ext = extension(file.mime)
+      return input.output
+        .save(Buffer.from(file.uri.slice(prefix.length), "base64"), ext ? `.${ext}` : "")
+        .pipe(Effect.catchDefect(() => Effect.succeed(`Could not save ${file.mime} attachment.`)))
+    })
+    const message = notice(
+      paths.length
+        ? { ...info, output: yield* truncate(input.output, [info.output ?? info.error, ...paths].join("\n")) }
+        : info,
+    )
     yield* input
       .synthetic({
         id: input.notificationID,
