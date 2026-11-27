@@ -2967,6 +2967,8 @@ export type ConfigEntry =
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
           subagent_depth?: number
+          subagent_job_reminder_minutes?: number
+          subagent_job_lead_note_minutes?: number
           location_idle_timeout?: string | false
           policies?: Array<{
             action:
