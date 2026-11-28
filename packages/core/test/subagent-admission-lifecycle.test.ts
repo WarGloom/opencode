@@ -670,7 +670,18 @@ describe("subagent admission lifecycle", () => {
         invocation: { kind: "team", agent: build, invocationID: id, teamRunID: team.teamRunID, member: overrides.member ?? team.member, provisioningAdmissionID: anchor.admissionID },
         target: { kind: "existing", sessionID: anchor.childSessionID },
       })
-      expect((yield* mailbox("mail-1").pipe(Effect.timeout("2 seconds"))).status).toBe("prepared")
+    const mail = yield* mailbox("mail-delivered").pipe(Effect.timeout("2 seconds"))
+    const delivered = yield* host.experimental.subagent.start({
+      admissionID: mail.admissionID,
+      prompt: { text: "mailbox replay" },
+      delivery: "steer",
+      mode: "foreground",
+      completion: "none",
+    }).pipe(Effect.timeout("2 seconds"))
+    expect(delivered.status).toBe("completed")
+    expect(delivered.outputModel).toBeDefined()
+    expect(yield* mailbox(mail.admissionID)).toEqual(delivered)
+    expect((yield* mailbox("mail-1").pipe(Effect.timeout("2 seconds"))).status).toBe("prepared")
       expect((yield* mailbox("mail-other", { member: "other" }).pipe(Effect.result))._tag).toBe("Failure")
       expect(yield* mailbox("mail-variant", { variant: "missing" }).pipe(Effect.flip, Effect.map((error) => (error as { reason?: string }).reason)))
         .toBe("Unavailable subagent model or variant")
