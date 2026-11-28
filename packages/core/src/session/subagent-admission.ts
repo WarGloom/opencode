@@ -157,7 +157,7 @@ export const make: Effect.Effect<Interface, never, Session.Service | SessionInbo
     return yield* admissions.authorize(bound, Effect.gen(function* () {
       const previous = yield* admissions.get(pluginID, input.admissionID)
       if (previous !== undefined) {
-        const original = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(SubagentAdmissionStore.Entry))(JSON.stringify({ ...previous, status: "prepared", generation: undefined, start: undefined, output: undefined, error: undefined, skills: undefined, revoked: undefined, ownerCancelled: undefined }))
+        const original = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(SubagentAdmissionStore.Entry))(JSON.stringify({ ...previous, status: "prepared", generation: undefined, start: undefined, output: undefined, outputModel: undefined, error: undefined, skills: undefined, revoked: undefined, ownerCancelled: undefined }))
         const requested = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(SubagentAdmissionStore.Entry))(JSON.stringify(bound))
         if (!isDeepStrictEqual(original, requested))
           return yield* new SubagentAdmissionStore.Conflict({ admissionID: input.admissionID, reason: "Admission binding changed" })
