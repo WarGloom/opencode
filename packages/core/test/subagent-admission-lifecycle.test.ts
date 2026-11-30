@@ -760,16 +760,18 @@ describe("subagent admission lifecycle", () => {
       const second = yield* host.experimental.subagent.prepare({ ...input, admissionID: `${name}-steer`, target: { kind: "existing", sessionID: first.childSessionID } })
       const steered = yield* host.experimental.subagent.start({ admissionID: second.admissionID, prompt: { text: "steer me" }, delivery: "steer", mode: "background", completion })
       expect(steered.run).toEqual(started.run)
-      return { ...fixture, run: started.run, steer: second, reported, reports }
+      return { ...fixture, run: started.run, steer: second, reported, reports, gate }
     })
     const userRows = (sessions: Session.Interface, sessionID: Session.ID) =>
       sessions.inbox(sessionID).pipe(Effect.map((items) => items.filter((item) => item.type === "user")))
 
     it.live("cancels steering the child never read when its run is interrupted and reports it to the parent", () =>
       Effect.gen(function* () {
-        const { sessions, host, run, steer, reported, reports, parent } = yield* steering("interrupt", "parent")
+        const { sessions, host, run, steer, reported, reports, parent, gate } = yield* steering("interrupt", "parent")
         yield* sessions.interrupt(run.childSessionID)
         const report = yield* Deferred.await(reported).pipe(Effect.timeout("2 seconds"))
+        // The fake model gate also blocks the parent after the report wakes it.
+        yield* gate.release
         // One report per outcome: the note rides on it, and its state is the job's status.
         yield* sessions.wait(parent.id).pipe(Effect.timeout("2 seconds"))
         expect(reports).toEqual([report])
