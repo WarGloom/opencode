@@ -72,7 +72,13 @@ Use `"random"` to choose an available provider automatically. Each session keeps
 
 ## Limits
 
-With random selection, a search that hits a rate limit, a used-up quota or plan limit, or an error reported by the provider's search service is retried with another available provider. A rate-limited provider waits for its `Retry-After` period, or 60 seconds when the response does not include one. A provider with a used-up quota or a reported error waits 15 minutes. The session keeps using the new provider. If every provider fails, the search reports the last provider's error. A provider you chose directly never fails over.
+With random selection, OpenCode retries the search with another available provider after these failures:
+
+- HTTP 429 (rate limit): The provider waits for its `Retry-After` period, or 60 seconds if the response has no valid period.
+- HTTP 401, 402, or 403 (authentication, payment, or access): The provider waits one hour.
+- HTTP 432 (quota or plan limit) or an MCP search tool error: The provider waits 15 minutes.
+
+The session keeps using the new provider. If every provider fails, the search reports the last provider's error. A provider you chose directly never fails over.
 
 ```text
 A provider returns HTTP 429
