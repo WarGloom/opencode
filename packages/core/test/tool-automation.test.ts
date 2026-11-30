@@ -387,6 +387,7 @@ describe("AutomationTools", () => {
         event: { subscribe: () => Stream.never },
         command: {
           list: () => Effect.die("unused command.list"),
+          hook: () => Effect.die("unused command.hook"),
           reload: () => Effect.void,
           transform: (callback) =>
             Effect.sync(() => {
@@ -417,6 +418,7 @@ describe("AutomationTools", () => {
         event: { subscribe: () => Stream.never },
         command: {
           list: () => Effect.die("unused command.list"),
+          hook: () => Effect.die("unused command.hook"),
           reload: () => Effect.void,
           transform: (callback) =>
             Effect.sync(() => {

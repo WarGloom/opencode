@@ -98,7 +98,12 @@ describe("SkillPlugin.Plugin", () => {
       const skill = yield* Skill.Service
       yield* SkillPlugin.Plugin.effect(
         host({
-          skill: { list: () => Effect.die("unused skill.list"), transform: skill.transform, reload: skill.reload },
+          skill: {
+            list: () => Effect.die("unused skill.list"),
+            hook: () => Effect.die("unused skill.hook"),
+            transform: skill.transform,
+            reload: skill.reload,
+          },
         }),
       ).pipe(
         Effect.provide(config()),
@@ -116,7 +121,12 @@ describe("SkillPlugin.Plugin", () => {
       const skill = yield* Skill.Service
       yield* SkillPlugin.Plugin.effect(
         host({
-          skill: { list: () => Effect.die("unused skill.list"), transform: skill.transform, reload: skill.reload },
+          skill: {
+            list: () => Effect.die("unused skill.list"),
+            hook: () => Effect.die("unused skill.hook"),
+            transform: skill.transform,
+            reload: skill.reload,
+          },
         }),
       ).pipe(
         Effect.provide(config()),

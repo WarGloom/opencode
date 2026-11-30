@@ -377,15 +377,17 @@ describe("ClaudeAgentPlugin idle subagents", () => {
       yield* reply(TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."))
 
       // Its shell will wake it again, so the next request reaches the same process.
+      const admit = () => Effect.die("Claude idle hook must not admit input")
       yield* hooks.trigger("session", "experimental.idle", {
         sessionID: child.id,
         background: [{ kind: "shell", sessionID: child.id, shellID: "shell-a", command: "sleep 60" }],
+        admit,
       })
       yield* reply(TestSessions.followup())
       expect(claude.runs).toHaveLength(1)
 
       // The idle timeout is minutes away, so only the idle hook can have stopped it.
-      yield* hooks.trigger("session", "experimental.idle", { sessionID: child.id, background: [] })
+      yield* hooks.trigger("session", "experimental.idle", { sessionID: child.id, background: [], admit })
       yield* Effect.promise(() => claude.runs[0]!.closed)
       claude.check()
     }),
