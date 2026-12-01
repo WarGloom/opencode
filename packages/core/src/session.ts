@@ -66,6 +66,7 @@ import { SessionModelTransport } from "./session/model-transport.js"
 import { aiClient } from "./effect/app-node-platform.js"
 import { Snapshot } from "./snapshot.js"
 import { Session } from "./session/session.js"
+import { SessionDrain } from "./session/drain.js"
 import type { SessionPromptAdmission } from "./session/prompt-admission.js"
 import { SessionDiff, TurnRangeError } from "./session/diff.js"
 import { LocationServiceMap } from "./location-service-map.js"
@@ -351,6 +352,7 @@ const layer = Layer.effect(
     const environments = yield* SessionEnvironment.Service
     const locations = yield* LocationServiceMap.Service
     const inbox = yield* SessionInbox.Service
+    const drains = yield* SessionDrain.Service
     const sessions = yield* Session.make()
     const handoff = yield* SessionHandoff.make
     const mediaBlob = (session: SessionSchema.Info) => SessionBlob.enabledFor(instances, session)
@@ -610,7 +612,7 @@ const layer = Layer.effect(
       }),
       move: moves.move,
       compact: (input) => sessions.forSession(input.sessionID).compact(input),
-      wait: (sessionID) => sessions.forSession(sessionID).wait(),
+      wait: (sessionID) => drains.awaiting(sessionID, sessions.forSession(sessionID).wait()),
       active: execution.active,
       background: Effect.fn("Session.background")(function* (sessionID) {
         yield* result.get(sessionID)
@@ -630,7 +632,7 @@ const layer = Layer.effect(
           })
           .pipe(Effect.catchTag("Session.SyntheticConflictError", Effect.die))
       }),
-      resume: (sessionID) => sessions.forSession(sessionID).resume(),
+      resume: (sessionID) => drains.awaiting(sessionID, sessions.forSession(sessionID).resume()),
       synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
       report: (input) => sessions.forSession(input.sessionID).report(input),
       continueAfterIdle: (input) =>
@@ -705,5 +707,6 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
     LocationServiceMap.node,
     FSUtil.node,
     App.node,
+    SessionDrain.node,
   ],
 })
