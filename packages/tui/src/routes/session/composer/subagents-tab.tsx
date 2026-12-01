@@ -13,7 +13,7 @@ import { Locale } from "../../../util/locale"
 import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { ownedJobs, sessionFamily } from "../../../util/session"
+import { contextUsage, ownedJobs, sessionFamily } from "../../../util/session"
 import { waitingJobs, waitingSummary } from "../waiting-jobs"
 
 interface SubagentEntry {
@@ -26,7 +26,7 @@ interface SubagentEntry {
   waitingJobs: JobInfo[]
   current: boolean
   prefix: string
-  model?: string
+  details?: string
 }
 
 export function SubagentsTab(props: { sessionID: string }) {
@@ -55,11 +55,22 @@ export function SubagentsTab(props: { sessionID: string }) {
       ({ session, prefix }): SubagentEntry => {
         const title = withTimestampedFallback(session)
         const agentMatch = title.match(/@(\w+) subagent/)
-        const model = session.model && display(
-          { providerID: session.model.providerID, modelID: session.model.id },
-          data.location.provider.list(session.location),
-          data.location.model.list(session.location),
-        )
+        const models = data.location.model.list(session.location)
+        const model =
+          session.model &&
+          display(
+            { providerID: session.model.providerID, modelID: session.model.id },
+            data.location.provider.list(session.location),
+            models,
+          )
+        const usage = contextUsage(data.session.message.list(session.id), models, session.revert?.messageID)
+        const details = [
+          model && `${model.model} ${model.provider}`,
+          model && session.model?.variant,
+          usage?.percent !== undefined ? `${usage.percent}% ctx` : undefined,
+        ]
+          .filter((item): item is string => Boolean(item))
+          .join(" · ")
         return {
           sessionID: session.id,
           agent: session.agent
@@ -73,7 +84,7 @@ export function SubagentsTab(props: { sessionID: string }) {
           waitingJobs: waitingJobs(jobs, session.id),
           current: session.id === route.sessionID,
           prefix,
-          model: model && `${model.model} ${model.provider}${session.model?.variant ? ` · ${session.model.variant}` : ""}`,
+          details: details || undefined,
         }
       },
     )
@@ -274,7 +285,9 @@ export function SubagentsTab(props: { sessionID: string }) {
                     >
                       {entry.prefix}
                       {entry.agent}: {entry.title}
-                      <Show when={entry.model}>{(model) => <span style={{ fg: theme.text.muted }}> {model()}</span>}</Show>
+                      <Show when={entry.details}>
+                        {(details) => <span style={{ fg: theme.text.muted }}> {details()}</span>}
+                      </Show>
                     </text>
                   </box>
                   <Show when={status()}>
