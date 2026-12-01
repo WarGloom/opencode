@@ -9,7 +9,7 @@ export interface SubagentDomain {
   readonly start: (input: StartInput, options?: { readonly signal?: AbortSignal }) => Promise<Receipt>
   readonly steer: (input: SteerInput, options?: { readonly signal?: AbortSignal }) => Promise<SteerResult>
   readonly get: (input: Target) => Promise<Receipt | undefined>
-  readonly wait: (input: WaitInput) => Promise<WaitResult>
+  readonly wait: (input: WaitInput, options?: { readonly signal?: AbortSignal }) => Promise<WaitResult>
   readonly cancel: (input: Target) => Promise<Receipt>
   readonly reconcile: (input?: { readonly parentSessionID?: Session.ID }) => Promise<readonly Receipt[]>
   /** Call only after restoring occupied permits and child instructions/MCP. */
