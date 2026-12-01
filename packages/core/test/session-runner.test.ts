@@ -8757,6 +8757,28 @@ describe("SessionDrain", () => {
     yield* Fiber.join(child)
   })
 
+  scenario("counts a step in retry backoff as streaming", function* (s) {
+    yield* s.admit("Retry once")
+    yield* s.llm.push(Stream.fail(providerUnavailable()), TestLLM.text("Recovered", "text-retried"))
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+
+    // The backoff is at least 1.6 seconds, so a 1-second drain expires before the step asks the model again.
+    const first = yield* drain({ timeout: "1 second" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* TestClock.adjust("1 second")
+    const { id } = yield* Fiber.join(first)
+    expect(yield* drain({ id, timeout: "1 second" })).toEqual({
+      id,
+      state: "expired",
+      inFlight: [{ sessionID, phase: "streaming" }],
+    })
+
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(2)
+  })
+
   scenario("lets a user stop a held step without asking the model", function* (s) {
     expect(yield* drain({ timeout: "600 seconds" })).toMatchObject({ state: "drained", inFlight: [] })
     yield* s.admit("Held before its first step")
