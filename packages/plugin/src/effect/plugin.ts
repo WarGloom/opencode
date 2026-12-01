@@ -1,4 +1,10 @@
-import type { CredentialApi, ExperimentalApi, ExperimentalGenerateApi, PluginApi } from "@opencode/client/effect/api"
+import type {
+  CredentialApi,
+  ExperimentalApi,
+  ExperimentalGenerateApi,
+  MessageApi,
+  PluginApi,
+} from "@opencode/client/effect/api"
 import type { Location } from "@opencode/schema/location"
 import type { Effect, Scope } from "effect"
 import type { PluginOptions } from "../options.js"
@@ -54,6 +60,8 @@ export interface Context {
   }
   readonly integration: IntegrationDomain
   readonly mcp: MCPDomain
+  /** Every stored message of a Session, filterable by type; unlike `session.context`, compaction does not cut it. */
+  readonly message: Pick<MessageApi<unknown>, "list">
   readonly model: ModelDomain
   /** @deprecated Use `experimental.generate.text`. */
   readonly generate: Pick<ExperimentalGenerateApi<unknown>, "text">

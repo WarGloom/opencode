@@ -799,6 +799,13 @@ const page = await ctx.session.list({ directory: ctx.location.directory, limit: 
 const next = page.cursor.next ? await ctx.session.list({ cursor: page.cursor.next, limit: 20 }) : undefined
 ```
 
+`session.context` returns only the messages after the last compaction. `message.list` reads the whole stored history,
+filtered by `type` before paging. Follow `cursor.next` with the same `type` and `limit`.
+
+```ts
+const switches = await ctx.message.list({ sessionID, type: "model-switched", order: "asc", limit: 200 })
+```
+
 Change the agent or model used by subsequent requests.
 
 ```ts
