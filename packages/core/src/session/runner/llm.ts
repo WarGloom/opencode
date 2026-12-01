@@ -418,6 +418,8 @@ const layer = Layer.effect(
             return outcome.needsContinuation
           }),
           Retry: Effect.fnUntraced(function* (outcome) {
+            // The step asks the model again, so a drain counts it as streaming through the backoff.
+            yield* drains.phase(sessionID, "streaming")
             retryAttempt = outcome.decision.attempt
             yield* retry.wait({
               decision: outcome.decision,
