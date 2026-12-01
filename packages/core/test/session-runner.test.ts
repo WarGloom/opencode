@@ -8792,4 +8792,36 @@ describe("SessionDrain", () => {
     yield* TestClock.adjust(SessionDrain.LEASE)
     expect(s.requests).toHaveLength(0)
   })
+
+  it.effect("stays drained once a caller read it, even when a skipped step's wait ends", () =>
+    Effect.gen(function* () {
+      const drains = yield* SessionDrain.Service
+      const parent = Session.ID.make("ses_drain_reported_parent")
+      const child = Session.ID.make("ses_drain_reported_child")
+      const ran: Session.ID[] = []
+      // The parent's step only runs tools, waiting for the child.
+      yield* drains.step({ sessionID: parent }, () => drains.phase(parent, "tools").pipe(Effect.andThen(Effect.never))).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const first = yield* drain({ timeout: "10 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* drains.step({ sessionID: child }, () => Effect.sync(() => void ran.push(child))).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const wait = yield* drains.awaiting(child, Effect.never, parent).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* TestClock.adjust(SessionDrain.POLL)
+      const { id } = yield* Fiber.join(first)
+      expect(yield* drain({ id, timeout: "10 seconds" })).toEqual({ id, state: "drained", inFlight: [] })
+
+      // The wait ends while the stop is on its way: the drain neither reopens nor expires and releases the child.
+      yield* Fiber.interrupt(wait)
+      yield* TestClock.adjust("10 seconds")
+      // It still names the reopened step, so a caller that polls again can see what the stop will cut.
+      expect(yield* drain({ id, timeout: "10 seconds" })).toEqual({
+        id,
+        state: "drained",
+        inFlight: [{ sessionID: parent, phase: "tools" }],
+      })
+      expect(ran).toEqual([])
+    }),
+  )
 })
