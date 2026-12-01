@@ -58,11 +58,15 @@ export const layer = Layer.effect(
         // The config change feed already covers {plugin,plugins} directories.
         if (ConfigEntryObserver.isDirectorySource(entries, operation.target, PluginSourceDirectory.names)) continue
         watched.add(operation.target)
-        const updates = yield* watcher.subscribe({
-          path: operation.target,
-          type: (yield* fs.isDir(operation.target)) ? "directory" : "file",
-          ignore: FSUtil.ignoreGlobs,
-        })
+        const updates = yield* watcher.subscribe(
+          (yield* fs.isDir(operation.target))
+            ? {
+                path: operation.target,
+                type: "directory",
+                ignore: [...FSUtil.ignoreGlobs, ...(yield* unrelatedDirectories(operation.target))],
+              }
+            : { path: operation.target, type: "file" },
+        )
         yield* updates.pipe(
           Stream.runForEach(() => PubSub.publish(configuredChanges, undefined)),
           Effect.catchCause((cause) =>
@@ -71,6 +75,27 @@ export const layer = Layer.effect(
           Effect.forkScoped({ startImmediately: true }),
         )
       }
+    })
+
+    // The operation for a local directory depends only on its package.json and entrypoints; PluginModule watches every
+    // file the entrypoints import. Skip root directories that hold no entrypoint: a repository used as a plugin can
+    // keep tens of thousands of directories in caches, worktrees or build output, and the native watcher crawls them
+    // all under one process-wide lock, which outlasts its subscribe timeout and stalls every other directory watch.
+    const unrelatedDirectories = Effect.fn("ConfigPluginSource.unrelatedDirectories")(function* (target: string) {
+      const root = yield* fs.resolve(target)
+      const kept = new Set<string>()
+      for (const entry of Object.values(Host.resolve({ directory: target }))) {
+        if (entry === undefined) continue
+        const relative = path.relative(root, yield* fs.resolve(fileURLToPath(entry)))
+        kept.add(relative.split(path.sep)[0] ?? relative)
+      }
+      // The scan lists a directory only when it resolves an entrypoint; if that entrypoint vanished since, keep the
+      // full watch so its return is still seen.
+      if (kept.size === 0) return []
+      const names = yield* fs.readDirectory(target).pipe(Effect.orElseSucceed(() => []))
+      const children = names.filter((name) => !kept.has(name)).map((name) => path.join(target, name))
+      const directories = yield* Effect.forEach(children, (child) => fs.isDir(child))
+      return children.filter((_, index) => directories[index])
     })
 
     return Service.of({
