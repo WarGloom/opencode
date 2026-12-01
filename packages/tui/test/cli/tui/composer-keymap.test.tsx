@@ -51,6 +51,7 @@ async function renderComposer(
   const interrupted: string[] = []
   const removed: string[] = []
   const viewed: string[] = []
+  const messageReads: string[] = []
   const ready = Promise.withResolvers<ReturnType<typeof useData>>()
   const switched = Promise.withResolvers<void>()
   let closed = 0
@@ -61,12 +62,18 @@ async function renderComposer(
     const location = { directory, project: { id: "proj_test", directory } }
     if (url.pathname === "/api/provider") return json({ location, data: [{ id: "anthropic", name: "Anthropic" }] })
     if (url.pathname === "/api/model") return json({ location, data: [
-      { id: "sonnet", providerID: "anthropic", name: "Claude Sonnet", variants: [] },
-      { id: "opus", providerID: "anthropic", name: "Claude Opus", variants: [] },
+      { id: "sonnet", providerID: "anthropic", name: "Claude Sonnet", variants: [], limit: { context: 200_000, output: 16_000 } },
+      { id: "opus", providerID: "anthropic", name: "Claude Opus", variants: [], limit: { context: 200_000, output: 16_000 } },
+      { id: "mystery", providerID: "anthropic", name: "Mystery", variants: [], limit: { context: 0, output: 0 } },
     ] })
     if (url.pathname === "/api/session/active")
       return json({ data: { "child-a": { type: "running" }, "child-b": { type: "running" } } })
     if (url.pathname === "/api/experimental/job") return json({ data: options.jobs ?? [] })
+    const messageSessionID = url.pathname.match(/^\/api\/session\/([^/]+)\/message$/)?.[1]
+    if (messageSessionID) {
+      messageReads.push(messageSessionID)
+      return json({ data: [], cursor: {} })
+    }
     const sessionID = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
     if (sessionID && sessionID in sessions) return json({ data: sessions[sessionID as keyof typeof sessions] })
     const interruptID = url.pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/)?.[1]
@@ -187,6 +194,7 @@ async function renderComposer(
     interrupted,
     removed,
     viewed,
+    messageReads,
     route: () => route.data,
     dispatch: (command: string) => dispatch(command),
     closed: () => closed,
@@ -321,6 +329,95 @@ test.each(["light", "dark"] as const)("subagent rows show model changes in %s mo
     composer.app.renderer.destroy()
   }
 })
+
+test.each(["light", "dark"] as const)(
+  "subagent rows show context percent from loaded usage and omit it when unavailable or limit is unknown in %s mode",
+  async (mode) => {
+    const composer = await renderComposer("subagents", {}, { mode })
+    try {
+      const initial = composer.app.captureCharFrame()
+      expect(initial).toContain("First Claude Sonnet Anthropic · high")
+      expect(initial).not.toContain("% ctx")
+      expect(composer.messageReads).toEqual([])
+
+      composer.app.renderer.start()
+      composer.events.emit({
+        id: "evt_step_start_a",
+        created: 1,
+        type: "session.step.started",
+        durable: { aggregateID: "child-a", seq: 1, version: 1 },
+        data: {
+          sessionID: "child-a",
+          assistantMessageID: "msg_child_a_1",
+          agent: "build",
+          model: { providerID: "anthropic", id: "sonnet", variant: "high" },
+          started: 1,
+        },
+      })
+      composer.events.emit({
+        id: "evt_step_end_a",
+        created: 2,
+        type: "session.step.ended",
+        durable: { aggregateID: "child-a", seq: 2, version: 1 },
+        data: {
+          sessionID: "child-a",
+          assistantMessageID: "msg_child_a_1",
+          finish: "stop",
+          cost: 0.42,
+          tokens: { input: 60_000, output: 4_000, reasoning: 2_000, cache: { read: 25_000, write: 5_000 } },
+        },
+      })
+      composer.events.emit({
+        id: "evt_step_start_b",
+        created: 3,
+        type: "session.step.started",
+        durable: { aggregateID: "child-b", seq: 1, version: 1 },
+        data: {
+          sessionID: "child-b",
+          assistantMessageID: "msg_child_b_1",
+          agent: "build",
+          model: { providerID: "anthropic", id: "mystery" },
+          started: 3,
+        },
+      })
+      composer.events.emit({
+        id: "evt_step_end_b",
+        created: 4,
+        type: "session.step.ended",
+        durable: { aggregateID: "child-b", seq: 2, version: 1 },
+        data: {
+          sessionID: "child-b",
+          assistantMessageID: "msg_child_b_1",
+          finish: "stop",
+          cost: 0.1,
+          tokens: { input: 50_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+      })
+
+      const updated = await composer.app.waitForFrame((frame) =>
+        frame.includes("First Claude Sonnet Anthropic · high · 48% ctx"),
+      )
+      const secondRow = updated.split("\n").find((line) => line.includes("Second"))
+      expect(secondRow).toBeDefined()
+      expect(secondRow).not.toContain("% ctx")
+
+      composer.app.mockInput.pressKey("a", { ctrl: true })
+      const inactive = await composer.app.waitForFrame((frame) => frame.includes("Third"))
+      expect(inactive.split("\n").find((line) => line.includes("Third"))).not.toContain("% ctx")
+      expect(composer.messageReads).toEqual([])
+
+      composer.app.mockInput.pressKey("a", { ctrl: true })
+      await composer.app.waitForFrame((frame) => frame.includes("48% ctx"))
+      composer.app.resize(44, 20)
+      await composer.app.renderOnce()
+      const narrow = composer.app.captureCharFrame()
+      expect(narrow).toContain("First")
+      expect(narrow).toContain(" Running")
+    } finally {
+      composer.app.renderer.destroy()
+    }
+  },
+)
 
 test("disabled subagent bindings have no component fallbacks", async () => {
   const composer = await renderComposer("subagents", {
