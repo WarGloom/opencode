@@ -43,7 +43,12 @@ export interface Interface {
    * because its wait cannot end before the stop. Waits from outside a step, such as background job observers, count
    * for nothing.
    */
-  readonly awaiting: <A, E, R>(sessionID: SessionSchema.ID, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly awaiting: <A, E, R>(
+    sessionID: SessionSchema.ID,
+    effect: Effect.Effect<A, E, R>,
+    /** The waiting Session when the wait runs outside its step's fibers, as a plugin's does. */
+    waiter?: SessionSchema.ID,
+  ) => Effect.Effect<A, E, R>
   /**
    * Starts a drain, or continues the one in progress, and answers within `POLL`. A drain stops new steps and waits
    * for the steps in flight. Once none is in flight it stays engaged, so the caller can stop the process at a safe
@@ -176,9 +181,9 @@ export const layer = Layer.effect(
           step.phase = phase
           notify()
         }),
-      awaiting: (sessionID, effect) =>
+      awaiting: (sessionID, effect, caller) =>
         Effect.gen(function* () {
-          const waiter = yield* CurrentStep
+          const waiter = caller ?? (yield* CurrentStep)
           if (waiter === undefined || waiter === sessionID) return yield* effect
           return yield* Effect.acquireUseRelease(
             Effect.sync(() => {

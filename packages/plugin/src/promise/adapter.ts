@@ -442,7 +442,7 @@ export function fromPromise(plugin: Plugin) {
               start: (input, options) => Effect.runPromiseWith(runtime)(host.experimental.subagent.start(input), options),
               steer: (input, options) => Effect.runPromiseWith(runtime)(host.experimental.subagent.steer(input), options),
               get: (input) => run(host.experimental.subagent.get(input)),
-              wait: (input) => run(host.experimental.subagent.wait(input)),
+              wait: (input, options) => Effect.runPromiseWith(runtime)(host.experimental.subagent.wait(input), options),
               cancel: (input) => run(host.experimental.subagent.cancel(input)),
               reconcile: (input) => run(host.experimental.subagent.reconcile(input)),
               ready: (input) => run(host.experimental.subagent.ready(input)),

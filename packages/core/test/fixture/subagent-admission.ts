@@ -22,6 +22,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { KV } from "@opencode/core/kv"
 import { Instance } from "@opencode/core/instance/service"
 import { Database } from "@opencode/core/database/database"
@@ -43,6 +44,7 @@ export const admissionTests = testEffect(
   Layer.merge(llmLayer, AppNodeBuilder.build(LayerNode.group([
     Session.node, Job.node, Bus.node, Database.node, KV.node, SessionStore.node, SessionInbox.node,
     Instance.node, LocationServiceMap.node, SubagentAdmissionStore.node, SubagentJob.node, SessionRestart.node, SessionExecution.node,
+    SessionDrain.node,
   ]), [
     Global.node.replace(tempGlobalLayer),
     offlineModels,
