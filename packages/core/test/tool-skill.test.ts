@@ -140,7 +140,6 @@ describe("SkillTool", () => {
                           permission: input.action,
                           resources: input.resources,
                           reason: "Blocked by Acme's policy",
-                          reason: "Blocked by Acme's policy",
                         }),
                       )
                     : Effect.void,
