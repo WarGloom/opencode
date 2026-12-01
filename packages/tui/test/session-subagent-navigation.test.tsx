@@ -158,3 +158,149 @@ test("loads child prompts while older grouped history is pending", async () => {
     await setup[Symbol.asyncDispose]()
   }
 })
+
+test("child session view shows one usage line with tokens, context percent and cost while Subagents tab is open", async () => {
+  const parent = {
+    id: "ses_usage_parent",
+    title: "Parent",
+    agent: "build",
+    projectID: "proj_test",
+    location: { directory },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, updated: 0 },
+  }
+  const child = {
+    id: "ses_usage_child",
+    parentID: parent.id,
+    title: "Scope credit spending by model",
+    agent: "sisyphus-junior",
+    model: { providerID: "openai", id: "gpt-6.2-sol", variant: "medium" },
+    projectID: "proj_test",
+    location: { directory },
+    cost: 0.42,
+    tokens: { input: 60_000, output: 4_000, reasoning: 2_000, cache: { read: 25_000, write: 5_000 } },
+    time: { created: 1, updated: 2 },
+  }
+  const location = { directory, project: { id: "proj_test", directory, canonical: directory } }
+  await using setup = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: { animations: false, tabs: { mode: "off" } },
+    args: { sessionID: child.id },
+    fetch: (url) => {
+      if (url.pathname === "/api/provider") return json({ location, data: [{ id: "openai", name: "OpenAI" }] })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [
+            {
+              id: "gpt-6.2-sol",
+              providerID: "openai",
+              name: "GPT-6.2 Sol",
+              variants: ["medium"],
+              limit: { context: 200_000, output: 16_000 },
+            },
+          ],
+        })
+      if (url.pathname === "/api/session/active") return json({ data: { [child.id]: { type: "running" } } })
+      if (url.pathname === "/api/session") return json({ data: [parent, child], cursor: {} })
+      if (url.pathname === `/api/session/${parent.id}`) return json({ data: parent })
+      if (url.pathname === `/api/session/${child.id}`) return json({ data: child })
+      if (url.pathname === `/api/session/${child.id}/message`)
+        return json({
+          data: [
+            {
+              id: "msg_child_assistant",
+              type: "assistant",
+              agent: "sisyphus-junior",
+              model: { providerID: "openai", id: "gpt-6.2-sol", variant: "medium" },
+              cost: 0.42,
+              tokens: { input: 60_000, output: 4_000, reasoning: 2_000, cache: { read: 25_000, write: 5_000 } },
+              time: { created: 1, completed: 2 },
+              content: [{ type: "text", text: "Analyzed spending." }],
+            },
+          ],
+          cursor: {},
+        })
+      if (url.pathname === `/api/session/${child.id}/inbox`) return json({ data: [] })
+    },
+  })
+  await setup.ready
+  const frame = await setup.waitForFrame(
+    (text) => text.includes("Subagents") && text.includes("96.0K (48%) · $0.42"),
+  )
+  expect(frame).toContain("GPT-6.2 Sol OpenAI · medium · 48% ctx")
+  expect(frame).toContain("1/1")
+  expect(frame).toContain("show inactive")
+  expect(frame).not.toContain("Parent ")
+  expect(frame).not.toContain("Prev ")
+  expect(frame).not.toContain("Next ")
+
+  const usageLines = frame.split("\n").filter((line) => line.includes("96.0K (48%) · $0.42"))
+  expect(usageLines.length).toBe(1)
+
+  setup.resize(44, 30)
+  const narrow = await setup.waitForFrame(
+    (text) => text.includes("Subagents") && text.includes("96.0K (48%) · $0.42"),
+  )
+  expect(narrow.split("\n").filter((line) => line.includes("96.0K (48%) · $0.42")).length).toBe(1)
+})
+
+test("child session view omits context percent when model limit is unknown", async () => {
+  const parent = {
+    id: "ses_unknown_parent",
+    title: "Parent",
+    agent: "build",
+    projectID: "proj_test",
+    location: { directory },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, updated: 0 },
+  }
+  const child = {
+    id: "ses_unknown_child",
+    parentID: parent.id,
+    title: "Unknown limit task",
+    agent: "build",
+    model: { providerID: "custom", id: "unknown-model" },
+    projectID: "proj_test",
+    location: { directory },
+    cost: 0.15,
+    tokens: { input: 12_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 1, updated: 2 },
+  }
+  await using setup = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: { animations: false, tabs: { mode: "off" } },
+    args: { sessionID: child.id },
+    fetch: (url) => {
+      if (url.pathname === "/api/session/active") return json({ data: { [child.id]: { type: "running" } } })
+      if (url.pathname === "/api/session") return json({ data: [parent, child], cursor: {} })
+      if (url.pathname === `/api/session/${parent.id}`) return json({ data: parent })
+      if (url.pathname === `/api/session/${child.id}`) return json({ data: child })
+      if (url.pathname === `/api/session/${child.id}/message`)
+        return json({
+          data: [
+            {
+              id: "msg_unknown_assistant",
+              type: "assistant",
+              agent: "build",
+              model: { providerID: "custom", id: "unknown-model" },
+              cost: 0.15,
+              tokens: { input: 12_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+              time: { created: 1, completed: 2 },
+              content: [{ type: "text", text: "Done." }],
+            },
+          ],
+          cursor: {},
+        })
+      if (url.pathname === `/api/session/${child.id}/inbox`) return json({ data: [] })
+    },
+  })
+  await setup.ready
+  const frame = await setup.waitForFrame((text) => text.includes("Subagents") && text.includes("12.5K · $0.15"))
+  expect(frame).not.toContain("% ctx")
+  expect(frame).not.toContain("12.5K (")
+})

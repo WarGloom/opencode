@@ -114,6 +114,7 @@ import { Keymap, type KeymapCommand } from "../../context/keymap"
 import { usePathFormatter } from "../../context/path-format"
 import { useLocation } from "../../context/location"
 import { Slot } from "../../plugin/render"
+import { contextUsage, formatContextUsage } from "../../util/session"
 import { usePlugin } from "../../plugin/context"
 import {
   cacheReuseDrop,
@@ -172,6 +173,11 @@ const BACKGROUND_TOOL_HINT_DELAY = 3_000
 // The tail comfortably overfills a tall viewport; older rows mount as the reader approaches them.
 const TRANSCRIPT_TAIL_ROWS = 40
 const TRANSCRIPT_BACKFILL_CHUNK = 60
+
+const money = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+})
 
 export function Session(props: {
   /** Renders this session embedded inside a panel instead of owning the routed page. */
@@ -380,6 +386,16 @@ export function Session(props: {
   const paddingX = createMemo(() => (paneWidth() < 44 ? 1 : 2))
   const contentWidth = createMemo(() => paneWidth() - paddingX() * 2)
   const models = createMemo(() => data.location.model.list(location()) ?? [])
+  const childUsage = createMemo(() => {
+    const current = session()
+    if (!current?.parentID) return []
+    const usage = contextUsage(messages(), models(), current.revert?.messageID)
+    const cost = data.session.cost(route.sessionID)
+    return [
+      usage ? formatContextUsage(usage.tokens, usage.percent) : undefined,
+      cost > 0 ? money.format(cost) : undefined,
+    ].filter((item): item is string => Boolean(item))
+  })
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const toast = useToast()
@@ -2270,6 +2286,13 @@ export function Session(props: {
                   />
                 </Match>
               </Switch>
+              <Show when={childUsage().length > 0}>
+                <box width="100%" flexDirection="row" justifyContent="flex-end" flexShrink={0}>
+                  <text fg={theme.text.muted} wrapMode="none" truncate>
+                    {childUsage().join(" · ")}
+                  </text>
+                </box>
+              </Show>
             </box>
           </Show>
         </box>
