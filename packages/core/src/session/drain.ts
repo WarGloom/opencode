@@ -32,11 +32,18 @@ export interface Interface {
    * step that it waited, so it can read state that changed meanwhile.
    */
   readonly step: <A, E, R>(
-    input: { readonly sessionID: SessionSchema.ID; readonly parentID?: SessionSchema.ID },
+    input: { readonly sessionID: SessionSchema.ID },
     effect: (held: boolean) => Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E, R>
   /** Records whether the Session's step in flight still receives its model response. */
   readonly phase: (sessionID: SessionSchema.ID, phase: Phase) => Effect.Effect<void>
+  /**
+   * Runs `effect`, which waits for the Session to go idle. Called from a step (a tool of it), the step is recorded as
+   * waiting for the Session; once that Session is held, a step that only runs tools no longer keeps a drain waiting,
+   * because its wait cannot end before the stop. Waits from outside a step, such as background job observers, count
+   * for nothing.
+   */
+  readonly awaiting: <A, E, R>(sessionID: SessionSchema.ID, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
   /**
    * Starts a drain, or continues the one in progress, and answers within `POLL`. A drain stops new steps and waits
    * for the steps in flight. Once none is in flight it stays engaged, so the caller can stop the process at a safe
@@ -47,6 +54,11 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionDrain") {}
+
+/** The Session whose step the current fiber belongs to; its tool fibers inherit it. */
+const CurrentStep = Context.Reference<SessionSchema.ID | undefined>("@opencode/SessionDrain/CurrentStep", {
+  defaultValue: () => undefined,
+})
 
 type Drain = {
   readonly id: string
@@ -61,8 +73,10 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const scope = yield* Effect.scope
-    const steps = new Map<SessionSchema.ID, { readonly parentID?: SessionSchema.ID; phase: Phase }>()
-    const held = new Map<SessionSchema.ID, SessionSchema.ID | undefined>()
+    const steps = new Map<SessionSchema.ID, { phase: Phase }>()
+    const held = new Set<SessionSchema.ID>()
+    // Open waits keyed by the waiting step's Session, then by the Session it waits for.
+    const awaited = new Map<SessionSchema.ID, Map<SessionSchema.ID, number>>()
     let current: Drain | undefined
     let previous: Drain | undefined
     let changed = Deferred.makeUnsafe<void>()
@@ -71,18 +85,18 @@ export const layer = Layer.effect(
       changed = Deferred.makeUnsafe<void>()
     }
 
-    // A step whose response has ended only runs tools. When a Session below it is held, one of those tools may wait
-    // for it, so the step must not keep the drain waiting: stopping it ends only the wait, and the held Session
-    // resumes after the restart like the step's own Session.
+    // A step whose response has ended only runs tools. When one of those tools waits for a held Session, or for a step
+    // that is itself blocked that way, the step must not keep the drain waiting: stopping it ends only the wait, and the
+    // held Session resumes after the restart like the step's own Session. Any other step stays in flight.
     const pending = () => {
-      const waiting = new Set([...held.values()].filter((parentID) => parentID !== undefined))
       const blocked = new Set<SessionSchema.ID>()
+      const waitsForStopped = (sessionID: SessionSchema.ID) =>
+        [...(awaited.get(sessionID)?.keys() ?? [])].some((target) => held.has(target) || blocked.has(target))
       for (let grew = true; grew; ) {
         grew = false
         for (const [sessionID, step] of steps) {
-          if (blocked.has(sessionID) || step.phase !== "tools" || !waiting.has(sessionID)) continue
+          if (blocked.has(sessionID) || step.phase !== "tools" || !waitsForStopped(sessionID)) continue
           blocked.add(sessionID)
-          if (step.parentID !== undefined) waiting.add(step.parentID)
           grew = true
         }
       }
@@ -131,7 +145,7 @@ export const layer = Layer.effect(
             while (current !== undefined) {
               waited = true
               const drain = current
-              held.set(input.sessionID, input.parentID)
+              held.add(input.sessionID)
               notify()
               yield* restore(Deferred.await(drain.released)).pipe(
                 Effect.ensuring(
@@ -142,9 +156,10 @@ export const layer = Layer.effect(
                 ),
               )
             }
-            steps.set(input.sessionID, { parentID: input.parentID, phase: "streaming" })
+            steps.set(input.sessionID, { phase: "streaming" })
             notify()
             return yield* restore(effect(waited)).pipe(
+              Effect.provideService(CurrentStep, input.sessionID),
               Effect.ensuring(
                 Effect.sync(() => {
                   steps.delete(input.sessionID)
@@ -160,6 +175,29 @@ export const layer = Layer.effect(
           if (step === undefined || step.phase === phase) return
           step.phase = phase
           notify()
+        }),
+      awaiting: (sessionID, effect) =>
+        Effect.gen(function* () {
+          const waiter = yield* CurrentStep
+          if (waiter === undefined || waiter === sessionID) return yield* effect
+          return yield* Effect.acquireUseRelease(
+            Effect.sync(() => {
+              const targets = awaited.get(waiter) ?? new Map<SessionSchema.ID, number>()
+              targets.set(sessionID, (targets.get(sessionID) ?? 0) + 1)
+              awaited.set(waiter, targets)
+              notify()
+            }),
+            () => effect,
+            () =>
+              Effect.sync(() => {
+                const targets = awaited.get(waiter)
+                const count = (targets?.get(sessionID) ?? 1) - 1
+                if (count > 0) targets?.set(sessionID, count)
+                else targets?.delete(sessionID)
+                if (targets?.size === 0) awaited.delete(waiter)
+                notify()
+              }),
+          )
         }),
       request: Effect.fn("SessionDrain.request")(function* (input) {
         const now = yield* Clock.currentTimeMillis
