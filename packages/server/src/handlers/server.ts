@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { PersistentPty } from "@opencode/core/persistent-pty"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { ForbiddenError, UnauthorizedError } from "@opencode/protocol/errors"
 import { Api } from "../api"
 import { ServerAuth } from "../auth"
@@ -19,6 +20,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
       const message = yield* denied
       if (message !== undefined) return yield* new ForbiddenError({ message })
     })
+    const drains = yield* SessionDrain.Service
 
     return handlers
       .handle("server.info", () =>
@@ -33,6 +35,9 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             capabilities: { persistentPty: PersistentPty.available },
           }
         }),
+      )
+      .handle("server.drain", (ctx) =>
+        drains.request({ id: ctx.payload.id, timeout: Duration.seconds(ctx.payload.timeout) }),
       )
       .handle("server.pair", () => allowed.pipe(Effect.andThen(pairing.issue())))
       .handle(

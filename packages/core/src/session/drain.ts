@@ -1,0 +1,187 @@
+export * as SessionDrain from "./drain.js"
+
+import { Clock, Context, Deferred, Duration, Effect, Exit, Layer } from "effect"
+import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { SessionSchema } from "./schema.js"
+
+/** What a step in flight is doing: receiving its model response, or running only the tool calls of that response. */
+export type Phase = "streaming" | "tools"
+
+export interface InFlight {
+  readonly sessionID: SessionSchema.ID
+  readonly phase: Phase
+}
+
+export interface Status {
+  readonly id: string
+  /** `draining` while a step is in flight, `drained` once none is, `expired` when the limit passed first. */
+  readonly state: "draining" | "drained" | "expired"
+  /** The steps that keep the drain waiting; empty once drained. */
+  readonly inFlight: ReadonlyArray<InFlight>
+}
+
+/** A request answers within this time, so a client polls instead of holding one connection for the whole drain. */
+export const POLL = Duration.seconds(5)
+/** A drain nobody asked about for this long is released: a client that died or gave up never holds steps for long. */
+export const LEASE = Duration.seconds(30)
+
+export interface Interface {
+  /**
+   * Runs one model step. While a drain is engaged the step does not start: the Session waits at this boundary
+   * until the drain is released, or until shutdown interrupts it like any other suspended execution. `held` tells the
+   * step that it waited, so it can read state that changed meanwhile.
+   */
+  readonly step: <A, E, R>(
+    input: { readonly sessionID: SessionSchema.ID; readonly parentID?: SessionSchema.ID },
+    effect: (held: boolean) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>
+  /** Records whether the Session's step in flight still receives its model response. */
+  readonly phase: (sessionID: SessionSchema.ID, phase: Phase) => Effect.Effect<void>
+  /**
+   * Starts a drain, or continues the one in progress, and answers within `POLL`. A drain stops new steps and waits
+   * for the steps in flight. Once none is in flight it stays engaged, so the caller can stop the process at a safe
+   * boundary. When `timeout` passes first, or no request arrives for `LEASE`, it is released and steps continue.
+   * Pass the `id` of an earlier answer to read that drain's outcome after it ended.
+   */
+  readonly request: (input: { readonly id?: string; readonly timeout: Duration.Input }) => Effect.Effect<Status>
+}
+
+export class Service extends Context.Service<Service, Interface>()("@opencode/SessionDrain") {}
+
+type Drain = {
+  readonly id: string
+  readonly deadline: number
+  lease: number
+  state: Status["state"]
+  inFlight: ReadonlyArray<InFlight>
+  readonly released: Deferred.Deferred<void>
+}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const scope = yield* Effect.scope
+    const steps = new Map<SessionSchema.ID, { readonly parentID?: SessionSchema.ID; phase: Phase }>()
+    const held = new Map<SessionSchema.ID, SessionSchema.ID | undefined>()
+    let current: Drain | undefined
+    let previous: Drain | undefined
+    let changed = Deferred.makeUnsafe<void>()
+    const notify = () => {
+      Deferred.doneUnsafe(changed, Exit.void)
+      changed = Deferred.makeUnsafe<void>()
+    }
+
+    // A step whose response has ended only runs tools. When a Session below it is held, one of those tools may wait
+    // for it, so the step must not keep the drain waiting: stopping it ends only the wait, and the held Session
+    // resumes after the restart like the step's own Session.
+    const pending = () => {
+      const waiting = new Set([...held.values()].filter((parentID) => parentID !== undefined))
+      const blocked = new Set<SessionSchema.ID>()
+      for (let grew = true; grew; ) {
+        grew = false
+        for (const [sessionID, step] of steps) {
+          if (blocked.has(sessionID) || step.phase !== "tools" || !waiting.has(sessionID)) continue
+          blocked.add(sessionID)
+          if (step.parentID !== undefined) waiting.add(step.parentID)
+          grew = true
+        }
+      }
+      return [...steps].flatMap(([sessionID, step]) => (blocked.has(sessionID) ? [] : [{ sessionID, phase: step.phase }]))
+    }
+
+    const release = (drain: Drain) => {
+      if (current === drain) current = undefined
+      previous = drain
+      Deferred.doneUnsafe(drain.released, Exit.void)
+      notify()
+    }
+
+    const supervise = Effect.fnUntraced(function* (drain: Drain) {
+      while (true) {
+        const signal = changed
+        const now = yield* Clock.currentTimeMillis
+        if (drain.state === "draining") {
+          drain.inFlight = pending()
+          if (drain.inFlight.length === 0) {
+            drain.state = "drained"
+            notify()
+            continue
+          }
+          if (now >= drain.deadline) {
+            drain.state = "expired"
+            return release(drain)
+          }
+        }
+        if (now >= drain.lease) return release(drain)
+        const wake = Math.min(drain.state === "draining" ? drain.deadline : drain.lease, drain.lease)
+        yield* Deferred.await(signal).pipe(Effect.timeoutOption(Duration.millis(wake - now)))
+      }
+    })
+
+    const settled = (drain: Drain): Effect.Effect<void> =>
+      Effect.suspend(() => (drain.state !== "draining" ? Effect.void : Deferred.await(changed).pipe(Effect.andThen(settled(drain)))))
+
+    const status = (drain: Drain): Status => ({ id: drain.id, state: drain.state, inFlight: drain.inFlight })
+
+    return Service.of({
+      step: (input, effect) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            let waited = false
+            while (current !== undefined) {
+              waited = true
+              const drain = current
+              held.set(input.sessionID, input.parentID)
+              notify()
+              yield* restore(Deferred.await(drain.released)).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    held.delete(input.sessionID)
+                    notify()
+                  }),
+                ),
+              )
+            }
+            steps.set(input.sessionID, { parentID: input.parentID, phase: "streaming" })
+            notify()
+            return yield* restore(effect(waited)).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  steps.delete(input.sessionID)
+                  notify()
+                }),
+              ),
+            )
+          }),
+        ),
+      phase: (sessionID, phase) =>
+        Effect.sync(() => {
+          const step = steps.get(sessionID)
+          if (step === undefined || step.phase === phase) return
+          step.phase = phase
+          notify()
+        }),
+      request: Effect.fn("SessionDrain.request")(function* (input) {
+        const now = yield* Clock.currentTimeMillis
+        if (current === undefined && input.id !== undefined && previous?.id === input.id) return status(previous)
+        let drain = current
+        if (drain === undefined) {
+          drain = {
+            id: crypto.randomUUID(),
+            deadline: now + Duration.toMillis(Duration.fromInputUnsafe(input.timeout)),
+            lease: now + Duration.toMillis(LEASE),
+            state: "draining",
+            inFlight: pending(),
+            released: Deferred.makeUnsafe<void>(),
+          }
+          current = drain
+          yield* supervise(drain).pipe(Effect.forkIn(scope))
+        } else drain.lease = now + Duration.toMillis(LEASE)
+        yield* settled(drain).pipe(Effect.timeoutOption(POLL))
+        return status(drain)
+      }),
+    })
+  }),
+)
+
+export const node = makeGlobalNode({ service: Service, layer, deps: [] })

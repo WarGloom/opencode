@@ -4,6 +4,9 @@
 [1mUSAGE[0m
   [36mopencode service stop [flags][0m
 
+[1mFLAGS[0m
+  [32m--drain[0m [2minteger[0m    First wait up to N seconds for model steps in flight to finish, starting no new one; if they do not, keep the server running and fail
+
 [1mGLOBAL FLAGS[0m
   [32m--help[0m, [32m-h[0m                                                          Show help information
   [32m--version[0m, [32m-v[0m                                                       Show version information
