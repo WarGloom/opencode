@@ -67,6 +67,7 @@ import { SessionModelTransport } from "./session/model-transport.js"
 import { aiClient } from "./effect/app-node-platform.js"
 import { Snapshot } from "./snapshot.js"
 import { Session } from "./session/session.js"
+import { SessionDrain } from "./session/drain.js"
 import type { SessionPromptAdmission } from "./session/prompt-admission.js"
 import { SessionDiff, TurnRangeError } from "./session/diff.js"
 import { LocationServiceMap } from "./location-service-map.js"
@@ -357,6 +358,7 @@ const layer = Layer.effect(
     const locations = yield* LocationServiceMap.Service
     const environmentLookup = yield* Environments.Service
     const inbox = yield* SessionInbox.Service
+    const drains = yield* SessionDrain.Service
     const sessions = yield* Session.make()
     const handoff = yield* SessionHandoff.make
     const mediaBlob = (session: SessionSchema.Info) => SessionBlob.enabledFor(instances, session)
@@ -626,7 +628,7 @@ const layer = Layer.effect(
       }),
       move: moves.move,
       compact: (input) => sessions.operations.compact(input.sessionID, input),
-      wait: sessions.operations.wait,
+      wait: (sessionID) => drains.awaiting(sessionID, sessions.operations.wait(sessionID)),
       active: execution.active,
       background: Effect.fn("Session.background")(function* (sessionID) {
         yield* result.get(sessionID)
@@ -650,7 +652,7 @@ const layer = Layer.effect(
           })
           .pipe(Effect.catchTag("Session.SyntheticConflictError", Effect.die))
       }),
-      resume: sessions.operations.resume,
+      resume: (sessionID) => drains.awaiting(sessionID, sessions.operations.resume(sessionID)),
       synthetic: (input) => sessions.operations.synthetic(input.sessionID, input),
       report: (input) => sessions.operations.report(input.sessionID, input),
       continueAfterIdle: (input) =>
@@ -739,5 +741,6 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
     Environments.node,
     FSUtil.node,
     App.node,
+    SessionDrain.node,
   ],
 })
