@@ -40,6 +40,11 @@ export type StopOptions = {
   readonly file?: string
   /** How to handle persistent terminals before stopping the service. */
   readonly pty?: "clear" | "handoff"
+  /**
+   * Seconds the service gets to finish its model steps in flight, starting no new one, before it is stopped.
+   * When they do not finish in time, or the service cannot drain, the stop fails and the service keeps running.
+   */
+  readonly drain?: number
 }
 
 /** Contents of the local service registration file. */

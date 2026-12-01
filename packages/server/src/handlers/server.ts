@@ -3,6 +3,7 @@ import { Duration, Effect } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { PersistentPty } from "@opencode/core/persistent-pty"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { UnauthorizedError } from "@opencode/protocol/errors"
 import { Api } from "../api"
 import { ServerAuth } from "../auth"
@@ -13,6 +14,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
   Effect.gen(function* () {
     const pairing = yield* ServerPairing.Service
     const auth = yield* ServerAuth.Config
+    const drains = yield* SessionDrain.Service
 
     return handlers
       .handle("server.info", () =>
@@ -27,6 +29,9 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             capabilities: { persistentPty: PersistentPty.available },
           }
         }),
+      )
+      .handle("server.drain", (ctx) =>
+        drains.request({ id: ctx.payload.id, timeout: Duration.seconds(ctx.payload.timeout) }),
       )
       .handle("server.pair", () => pairing.issue())
       .handle(

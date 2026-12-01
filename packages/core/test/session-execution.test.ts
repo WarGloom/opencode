@@ -18,6 +18,7 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionEvent } from "@opencode/core/session/event"
@@ -65,6 +66,7 @@ const it = testEffect(
       SubagentAdmissionStore.node,
       Instance.node,
       FSUtil.node,
+      SessionDrain.node,
     ]),
   ),
 )
@@ -193,6 +195,35 @@ describe("SessionExecution lifecycle", () => {
       yield* Scope.close(scope, Exit.void)
       expect((yield* claims(database))[interrupted]).toBe(true)
       expect(yield* execution.isActive(interrupted)).toBe(false)
+    }),
+  )
+
+  it.effect("a step held by a drain keeps its claim through teardown and never runs", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const drains = yield* SessionDrain.Service
+      const sessionID = Session.ID.make("ses_claim_drain_held")
+      yield* seedSessions(database, [sessionID])
+      expect(yield* drains.request({ timeout: "600 seconds" })).toMatchObject({ state: "drained", inFlight: [] })
+
+      const entering = yield* Deferred.make<void>()
+      let ran = false
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        Deferred.succeed(entering, undefined).pipe(
+          Effect.andThen(drains.step({ sessionID }, () => Effect.sync(() => void (ran = true)))),
+        ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
+      yield* Deferred.await(entering)
+      expect((yield* claims(database))[sessionID]).toBe(true)
+
+      // A stop at the held boundary is a shutdown interrupt: the claim stays for the next server's resume.
+      yield* Scope.close(scope, Exit.void)
+      expect(ran).toBe(false)
+      expect((yield* claims(database))[sessionID]).toBe(true)
     }),
   )
 

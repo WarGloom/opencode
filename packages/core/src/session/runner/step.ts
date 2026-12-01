@@ -18,6 +18,7 @@ import { Snapshot } from "../../snapshot.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
 import { QuestionTool } from "../../tool/plugin/question.js"
+import type { SessionDrain } from "../drain.js"
 import { StepFailedError } from "../error.js"
 import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
@@ -49,6 +50,9 @@ interface Input {
   readonly interruption?: () => "user" | "shutdown" | undefined
   /** Records that the step is about to stop the execution itself, so it settles as that stop rather than teardown. */
   readonly stopReason?: (reason: "user") => Effect.Effect<void>
+  /** Told when the model response starts streaming and when only its tool calls remain. */
+  readonly phase?: (phase: SessionDrain.Phase) => Effect.Effect<void>
+  /** Told when the model response starts streaming and when only its tool calls remain. */
   /** Whether this server is handing its process daemon over to the next one (see `PersistentPty.handoffPrepared`). */
   readonly handoffPrepared?: () => boolean
   readonly sessionID: SessionSchema.ID
@@ -85,6 +89,7 @@ export const make = Effect.gen(function* () {
   const toolOutput = yield* ToolOutput.Service
 
   const attempt = Effect.fn("SessionStep.attempt")(function* (input: Input) {
+    if (input.phase) yield* input.phase("streaming")
     // The start snapshot only has to exist before local tools run, which cannot happen before Step.Started,
     // so it is captured while the provider request is in flight instead of delaying it.
     const pendingStartSnapshot = yield* snapshots.capture().pipe(Effect.forkScoped)
@@ -182,6 +187,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const stream = yield* restore(providerStream).pipe(Effect.exit)
+        if (input.phase) yield* input.phase("tools")
         const streamFailure = Option.getOrUndefined(Exit.findErrorOption(stream))
         const streamDefect =
           Exit.isFailure(stream) && Cause.hasDies(stream.cause) ? Cause.squash(stream.cause) : undefined
@@ -238,15 +244,6 @@ export const make = Effect.gen(function* () {
             : false
         if (overflow === true || typeof overflow === "object") {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
-            sessionID: input.sessionID,
-            model: input.model.ref,
-            message: streamFailure?.message,
-          })
-          return Outcome.Compacted()
-        }
-
-        if (
-          !publisher.record().outputStarted &&
           streamFailure instanceof AIError &&
           streamFailure.details.kind === "invalid-reasoning" &&
           sendsEmptySignature(input.prepared.request, providerMetadataKey) &&

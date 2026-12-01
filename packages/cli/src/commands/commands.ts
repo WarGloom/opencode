@@ -5,6 +5,16 @@ import { Spec } from "../framework/spec"
 import { parseServerURL } from "../services/service-urls"
 import { Updater } from "../services/updater"
 
+// Opt-in: without it a stop ends model responses in flight, which the next server resumes from their last step.
+const drainFlag = () =>
+  Flag.Int("drain").pipe(
+    Flag.withSchema(Schema.Int.check(Schema.isGreaterThan(0))),
+    Flag.withDescription(
+      "First wait up to N seconds for model steps in flight to finish, starting no new one; if they do not, keep the server running and fail",
+    ),
+    Flag.optional,
+  )
+
 export const PrintLogs = GlobalFlag.Setting("print-logs")({
   flag: Flag.Boolean("print-logs").pipe(
     Flag.withDescription("Print logs to stderr (server logs require --standalone)"),
@@ -522,9 +532,9 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       description: "Manage the background server",
       commands: [
         Spec.make("start", { description: "Start the background server" }),
-        Spec.make("restart", { description: "Restart the background server" }),
+        Spec.make("restart", { description: "Restart the background server", params: { drain: drainFlag() } }),
         Spec.make("status", { description: "Show background server status" }),
-        Spec.make("stop", { description: "Stop the background server" }),
+        Spec.make("stop", { description: "Stop the background server", params: { drain: drainFlag() } }),
         Spec.make("get", {
           description: "Get service configuration",
           params: {

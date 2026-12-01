@@ -9,6 +9,8 @@ export type ServerInfo = {
   capabilities?: { persistentPty?: boolean | undefined } | undefined
 }
 
+export type SessionID = string
+
 export type PairingCode = { code: string; expires_in: number }
 
 export type PairingSession = { token: string }
@@ -50,8 +52,6 @@ export type PluginFeatures = { server?: true; tui?: true; rpc?: true; gui?: true
 export type PluginState = { status: "active" } | { status: "failed"; error: string; ref?: string }
 
 export type PluginGuiBundle = { code: string; revision: string; options: { [x: string]: JsonValue } }
-
-export type SessionID = string
 
 export type SessionMessageID = string
 
@@ -455,6 +455,12 @@ export type ConfigModelReasoning =
 
 export type ConfigShellOption = { path: string; name: string; acceptable: boolean }
 
+export type ServerDrain = {
+  id: string
+  state: "draining" | "drained" | "expired"
+  inFlight: Array<{ sessionID: SessionID; phase: "streaming" | "tools" }>
+}
+
 export type LocationPublicRef = { directory: AbsolutePath }
 
 export type FileSystemWrite = { path: AbsolutePath }
@@ -469,6 +475,8 @@ export type LocationPublicInfo = {
   directory: AbsolutePath
   project: { id: ProjectID; directory: AbsolutePath; canonical: AbsolutePath }
 }
+
+export type AutomationTarget = { session: SessionID; subagent?: never } | { subagent: AgentID; session?: never }
 
 export type ModelRef = { id: string; providerID: ProviderID; variant?: string }
 
@@ -485,8 +493,6 @@ export type ConfigModelVariantSettings = { compaction?: ProviderCompaction; enco
 export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
-
-export type AutomationTarget = { session: SessionID; subagent?: never } | { subagent: AgentID; session?: never }
 
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
@@ -1222,6 +1228,8 @@ export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
 
 export type WorktreeList = Array<WorktreeDirectory>
 
+export type AutomationActionPrompt = { type: "prompt"; prompt: string; to: AutomationTarget }
+
 export type SessionMessageModelSelected = {
   id: SessionMessageID
   metadata?: { [x: string]: JsonValue }
@@ -1287,8 +1295,6 @@ export type ModelVariant = {
 }
 
 export type PermissionRuleset = Array<PermissionRule>
-
-export type AutomationActionPrompt = { type: "prompt"; prompt: string; to: AutomationTarget }
 
 export type UsageLimitsBudget = {
   id: string
@@ -2638,6 +2644,8 @@ export type ReferenceInfo = {
   source: ReferenceSource
 }
 
+export type AutomationAction = AutomationActionPrompt | AutomationActionCode | AutomationActionShell
+
 export type SessionMessageCompaction =
   | SessionMessageCompactionRunning
   | SessionMessageCompactionCompleted
@@ -2990,8 +2998,6 @@ export type ConfigEntry =
     }
   | { type: "directory"; path: AbsolutePath }
 
-export type AutomationAction = AutomationActionPrompt | AutomationActionCode | AutomationActionShell
-
 export type UsageLimitsInfo = {
   workspace: { id: string; name?: string; usageURL: string }
   go?: UsageLimitsGo
@@ -3082,26 +3088,6 @@ export type SpacePage = SpaceSnapshot | SpaceDelta
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
 
-export type AgentInfo = {
-  id: AgentID
-  name: string
-  model?: ModelRef
-  request: ProviderRequest
-  system?: string
-  instructions?: string | { selected: string; unselected: string }
-  description?: string
-  mode: "subagent" | "primary" | "all"
-  hidden: boolean
-  color?: AgentColor
-  steps?: number
-  permissions: PermissionRuleset
-}
-
-export type SessionsResponse = {
-  data: Array<SessionInfo>
-  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
-}
-
 export type AutomationInfo = {
   id: AutomationID
   name: string
@@ -3120,6 +3106,26 @@ export type AutomationInfo = {
   lastOutput?: string
   state?: JsonValue
   time: { created: number; updated: number }
+}
+
+export type AgentInfo = {
+  id: AgentID
+  name: string
+  model?: ModelRef
+  request: ProviderRequest
+  system?: string
+  instructions?: string | { selected: string; unselected: string }
+  description?: string
+  mode: "subagent" | "primary" | "all"
+  hidden: boolean
+  color?: AgentColor
+  steps?: number
+  permissions: PermissionRuleset
+}
+
+export type SessionsResponse = {
+  data: Array<SessionInfo>
+  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
 }
 
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
@@ -3753,6 +3759,10 @@ export const isVcsInitNotSupportedError = (value: unknown): value is VcsInitNotS
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "VcsInitNotSupportedError"
 
 export type ServerInfoOutput = ServerInfo
+
+export type ServerDrainInput = { readonly timeout: number; readonly id?: string | undefined }
+
+export type ServerDrainOutput = ServerDrain
 
 export type ServerPairOutput = PairingCode
 

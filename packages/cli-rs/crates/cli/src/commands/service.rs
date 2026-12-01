@@ -24,11 +24,19 @@ pub fn run(_context: &Context, args: &ServiceArgs) -> error::Result<()> {
     let Some(command) = &args.command else { return crate::help::print(&["service"]) };
     let local = Local::from_env()?;
     match command {
+        // The drain request and its polling live in the TypeScript client; see parity/deviations/O93-service-drain.md.
+        ServiceCommand::Restart { drain: Some(_) } | ServiceCommand::Stop { drain: Some(_) } => {
+            let child = delegate::spawn(&TsCommand::from_env(), std::env::args_os().skip(1))?;
+            match delegate::exit_code(crate::signals::wait_child("service drain", child, false)?) {
+                0 => Ok(()),
+                code => Err(Exit(u8::try_from(code).unwrap_or(1)).into()),
+            }
+        }
         ServiceCommand::Start => {
             local.config().read()?;
             print(&(block_on(local.ensure())??.service.endpoint.url + "\n"))
         }
-        ServiceCommand::Restart => {
+        ServiceCommand::Restart { drain: None } => {
             local.config().read()?;
             print(&(block_on(local.restart())?? + "\n"))
         }
@@ -36,7 +44,7 @@ pub fn run(_context: &Context, args: &ServiceArgs) -> error::Result<()> {
             let found = block_on(local.discover())?;
             print(&(found.map_or("stopped".into(), |found| found.service.endpoint.url) + "\n"))
         }
-        ServiceCommand::Stop => block_on(local.stop())?,
+        ServiceCommand::Stop { drain: None } => block_on(local.stop())?,
         ServiceCommand::Get(get) => print(&(local.config().get(get.key.as_deref(), get.name.as_deref())? + "\n")),
         ServiceCommand::Set(set) => {
             let edit = Edit::set(&set.key, &set.value, set.env_value.as_deref())?;

@@ -52,6 +52,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { Money } from "@opencode/schema/money"
 import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunner } from "@opencode/core/session/runner/index"
@@ -95,6 +96,7 @@ import {
   Context,
   DateTime,
   Deferred,
+  Duration,
   Effect,
   Exit,
   Fiber,
@@ -270,6 +272,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     }>(),
     closedTransports: new Array<Session.ID>(),
     spans: new Array<Tracer.NativeSpan>(),
+    // Extra work the `echo` tool waits for, the way a plugin tool that waits for a child Session would.
+    echoWaits: Effect.void as Effect.Effect<void>,
     blockTools: (count = 1) =>
       Effect.acquireRelease(
         Effect.all({ started: Deferred.make<void>(), release: Deferred.make<void>() }).pipe(
@@ -349,6 +353,7 @@ const layer = Layer.unwrap(
                   state.authorizations.push(context)
                   state.executions.push(text)
                   yield* state.awaitToolBarrier
+                  yield* Effect.suspend(() => state.echoWaits)
                   return { output: { text }, content: text }
                 }),
             },
@@ -575,6 +580,7 @@ const layer = Layer.unwrap(
         SessionExecution.node,
         Instance.node,
         Session.node,
+        SessionDrain.node,
       ]),
       [
         ...replacements,
@@ -8630,5 +8636,95 @@ describe("SessionRunnerLLM", () => {
     expect(defect).toBeInstanceOf(Error)
     if (!(defect instanceof Error)) return
     expect(defect.message).toBe("Tool input delta before start: call-1")
+  })
+})
+
+describe("SessionDrain", () => {
+  const drain = (input: { readonly id?: string; readonly timeout: Duration.Input }) =>
+    SessionDrain.Service.use((drains) => drains.request(input))
+
+  scenario("lets the step in flight finish its tools and holds the next step until released", function* (s) {
+    yield* s.admit("Echo, then answer")
+    yield* s.llm.push(TestLLM.toolCall("call-drain", "echo", { text: "draining" }), TestLLM.text("Done", "text-drained"))
+    const tools = yield* s.blockTools()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+
+    const first = yield* drain({ timeout: "600 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* TestClock.adjust(SessionDrain.POLL)
+    const waiting = yield* Fiber.join(first)
+    expect(waiting).toMatchObject({ state: "draining", inFlight: [{ sessionID, phase: "tools" }] })
+
+    yield* tools.release
+    expect(yield* drain({ id: waiting.id, timeout: "600 seconds" })).toEqual({ id: waiting.id, state: "drained", inFlight: [] })
+    // The finished step is durable and the next one has not asked the model: a stop here cuts no response.
+    expect(s.requests).toHaveLength(1)
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Echo, then answer"),
+      Expected.assistant({}, [Expected.completedTool({ id: "call-drain" }, { content: [Expected.text("draining")] })]),
+    ])
+    expect(yield* SessionExecution.Service.use((execution) => execution.isActive(sessionID))).toBe(true)
+
+    // Nobody stopped the server within the lease, so the held step runs.
+    yield* TestClock.adjust(SessionDrain.LEASE)
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(2)
+  })
+
+  scenario("expires at its limit, names the step still in flight, and keeps serving", function* (s) {
+    yield* s.admit("Echo slowly")
+    yield* s.llm.push(TestLLM.toolCall("call-slow", "echo", { text: "slow" }), TestLLM.text("Done", "text-slow"))
+    const tools = yield* s.blockTools()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+
+    const first = yield* drain({ timeout: "4 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* TestClock.adjust("4 seconds")
+    const { id } = yield* Fiber.join(first)
+    expect(yield* drain({ id, timeout: "4 seconds" })).toEqual({
+      id,
+      state: "expired",
+      inFlight: [{ sessionID, phase: "tools" }],
+    })
+
+    yield* tools.release
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(2)
+  })
+
+  scenario("does not wait for a child that a parent's tool is waiting for", function* (s) {
+    const childID = Session.ID.make("ses_runner_drain_child")
+    yield* insertSession(childID, sessionID)
+    const delegating = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    s.echoWaits = Deferred.succeed(delegating, undefined).pipe(
+      Effect.andThen(Deferred.await(go)),
+      Effect.andThen(s.session.prompt({ sessionID: childID, text: "Child work", resume: false })),
+      Effect.andThen(s.session.resume(childID)),
+      Effect.orDie,
+      Effect.asVoid,
+    )
+    yield* s.admit("Delegate")
+    yield* s.llm.push(
+      TestLLM.toolCall("call-delegate", "echo", { text: "delegate" }),
+      TestLLM.text("Child done", "text-child"),
+      TestLLM.text("Parent done", "text-parent"),
+    )
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Deferred.await(delegating)
+
+    // Until a child is held, the parent's running tool is ordinary work in flight.
+    const first = yield* drain({ timeout: "600 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    yield* TestClock.adjust(SessionDrain.POLL)
+    const waiting = yield* Fiber.join(first)
+    expect(waiting).toMatchObject({ state: "draining", inFlight: [{ sessionID, phase: "tools" }] })
+    yield* Deferred.succeed(go, undefined)
+    // The child is held before its first step, and the parent's step only waits for it.
+    expect(yield* drain({ id: waiting.id, timeout: "600 seconds" })).toEqual({ id: waiting.id, state: "drained", inFlight: [] })
+    expect(s.requests).toHaveLength(1)
+
+    yield* TestClock.adjust(SessionDrain.LEASE)
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(3)
   })
 })

@@ -70,6 +70,15 @@ const server = Bun.serve({
     }
     if (pathname === "/api/experimental/persistent-pty/handoff" && mode === "handoff-broken")
       return new Response(null, { status: 500 })
+    if (pathname === "/api/drain" && (mode === "drain" || mode === "drain-expired")) {
+      if (request.method !== "POST" || request.headers.get("authorization") !== "Basic " + btoa("opencode:private"))
+        return new Response(null, { status: 401 })
+      const body = (await request.json()) as { readonly timeout: number; readonly id?: string }
+      await appendFile(registration + ".drain", JSON.stringify(body) + "\n")
+      if (mode === "drain-expired")
+        return Response.json({ id: "drain-1", state: "expired", inFlight: [{ sessionID: "ses_busy", phase: "streaming" }] })
+      return Response.json({ id: "drain-1", state: body.id === undefined ? "draining" : "drained", inFlight: [] })
+    }
     if (pathname !== "/api/info") return new Response(null, { status: 404 })
     if (mode === "protocol" && (await Bun.file(registration + ".missing-health").exists()))
       return new Response(null, { status: 404 })

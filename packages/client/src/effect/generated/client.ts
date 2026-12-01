@@ -6,6 +6,8 @@ import { HttpApiClient } from "effect/http-api"
 import { ClientApi } from "../../contract"
 import type {
   ServerInfoOutput,
+  ServerDrainInput,
+  ServerDrainOutput,
   ServerPairOutput,
   ServerConnectInput,
   ServerConnectOutput,
@@ -410,6 +412,13 @@ const preserveStream =
 const EndpointServerInfo = (raw: RawClient["server.server"]) => () =>
   preserveEffect<ServerInfoOutput>()(raw["server.info"]({}).pipe(Effect.mapError(mapClientError)))
 
+const EndpointServerDrain = (raw: RawClient["server.server"]) => (input: ServerDrainInput) =>
+  preserveEffect<ServerDrainOutput>()(
+    raw["server.drain"]({ payload: { timeout: input["timeout"], id: input["id"] } }).pipe(
+      Effect.mapError(mapClientError),
+    ),
+  )
+
 const EndpointServerPair = (raw: RawClient["server.server"]) => () =>
   preserveEffect<ServerPairOutput>()(raw["server.pair"]({}).pipe(Effect.mapError(mapClientError)))
 
@@ -420,6 +429,7 @@ const EndpointServerConnect = (raw: RawClient["server.server"]) => (input: Serve
 
 const adaptGroupServer = (raw: RawClient["server.server"]) => ({
   info: EndpointServerInfo(raw),
+  drain: EndpointServerDrain(raw),
   pair: EndpointServerPair(raw),
   connect: EndpointServerConnect(raw),
 })
