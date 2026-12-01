@@ -338,7 +338,7 @@ it.effect("prefers explicit provider cache keys over common affinity", () =>
 
 for (const [packageName, key] of [
   ["@ai-sdk/perplexity", "perplexity"],
-  ["@ai-sdk/github-copilot", "copilot"],
+  ["@ai-sdk/github-copilot", "github-copilot"],
 ] as const) {
   it.effect(`does not forward common cache keys to ${packageName}`, () =>
     Effect.gen(function* () {
