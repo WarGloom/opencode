@@ -11,7 +11,7 @@ import { CodeModeAgents } from "../../codemode/agents.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
-import { Environments } from "../../environments.js"
+import { Environments } from "../../environment/environments.js"
 import { SessionCwd } from "../cwd.js"
 import { SessionDrain } from "../drain.js"
 import { InstructionState } from "../instruction-state.js"
@@ -29,7 +29,6 @@ import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
-import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
 import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
@@ -53,6 +52,9 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const flags = yield* Flag.Service
+    const lifecycle = yield* LocationLifecycle.Service
+    const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
     const modelTransport = yield* SessionModelTransport.Service
     const db = (yield* Database.Service).db
@@ -66,18 +68,9 @@ const layer = Layer.effect(
     const steps = yield* SessionStep.make
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
-    const signatures = yield* ThinkingSignature.Service
     const drains = yield* SessionDrain.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
-
-    // Completes an assistant whose step never published a terminal, so its row cannot stay open.
-    const settleAssistant = (sessionID: SessionSchema.ID, assistantMessageID: SessionMessage.ID) =>
-      bus.publish(SessionEvent.Step.Failed, {
-        sessionID,
-        assistantMessageID,
-        error: { type: "aborted", message: "Step interrupted" },
-      })
 
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
@@ -234,16 +227,16 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        const result = yield* drains.step({ sessionID, parentID: next.context.session.parentID }, (held) =>
+        // A step held by a drain reloads its context: input may have arrived while it waited.
+        const result = yield* drains.step({ sessionID }, (held) =>
           held
             ? prepareContext(sessionID).pipe(
                 Effect.flatMap(context.load),
-                Effect.flatMap((loaded) => runStep(loaded, step, input.interruption, input.stopReason)),
+                Effect.flatMap((loaded) => runStep(loaded, step, input.interruption)),
               )
-            : runStep(next.context, step, input.interruption, input.stopReason),
+            : runStep(next.context, step, input.interruption),
         )
         if (result === "compaction-vetoed") return DrainResult.Complete()
-        // A step held by a drain reloads its context: input may have arrived while it waited.
         step++
         at = result ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
@@ -264,14 +257,12 @@ const layer = Layer.effect(
       first: SessionContext.Loaded,
       step: number,
       interruption: DrainInput["interruption"],
-      stopReason: DrainInput["stopReason"],
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID)
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
-      let recoverSignature = true
       let recoverContinuation = true
       let retryAttempt: number | undefined
       let compactionVetoed = false
@@ -343,7 +334,6 @@ const layer = Layer.effect(
           .attempt({
             isLocationClosed: lifecycle.isClosed,
             interruption,
-            stopReason,
             phase: (phase) => drains.phase(sessionID, phase),
             handoffPrepared: pty.handoffPrepared,
             sessionID,
@@ -415,11 +405,6 @@ const layer = Layer.effect(
                     )
                 : Effect.succeed(false),
             ),
-            recoverSignature: Effect.sync(() => {
-              if (!recoverSignature) return false
-              signatures.reject(loaded.model)
-              return true
-            }),
           })
           .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
         retryAttempt = undefined
@@ -434,19 +419,11 @@ const layer = Layer.effect(
           }),
           Retry: Effect.fnUntraced(function* (outcome) {
             retryAttempt = outcome.decision.attempt
-            yield* retry
-              .wait({
-                decision: outcome.decision,
-                error: outcome.error,
-                assistantMessageID,
-              })
-              .pipe(
-                Effect.onInterrupt(() =>
-                  outcome.freshAssistant || interruption?.() === "shutdown"
-                    ? Effect.void
-                    : settleAssistant(sessionID, assistantMessageID),
-                ),
-              )
+            yield* retry.wait({
+              decision: outcome.decision,
+              error: outcome.error,
+              assistantMessageID,
+            })
             if (outcome.freshAssistant) assistantMessageID = SessionMessage.ID.create()
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
@@ -480,17 +457,16 @@ const layer = Layer.effect(
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
             assistantMessageID = SessionMessage.ID.create()
           }),
-          Compacted: Effect.fnUntraced(function* () {
-            recoverOverflow = false
-            assistantMessageID = SessionMessage.ID.create()
-            if (compactionVetoed) return "compaction-vetoed" as const
-          }),
-          RequireSignature: Effect.fnUntraced(function* () {
-            recoverSignature = false
-          }),
-          RecoverFull: Effect.fnUntraced(function* () {
-            recoverContinuation = false
-          }),
+          Compacted: () =>
+            Effect.sync(() => {
+              recoverOverflow = false
+              assistantMessageID = SessionMessage.ID.create()
+              if (compactionVetoed) return "compaction-vetoed" as const
+            }),
+          RecoverFull: () =>
+            Effect.sync(() => {
+              recoverContinuation = false
+            }),
         })
         if (completed !== undefined) return completed
       }
@@ -585,7 +561,6 @@ const layer = Layer.effect(
             executed: tool.executed === true,
           })
         }
-        yield* settleAssistant(sessionID, message.id)
       }
     })
 
@@ -614,7 +589,6 @@ export const node = makeLocationNode({
     PluginHooks.node,
     Job.node,
     SessionTitle.node,
-    ThinkingSignature.node,
     Snapshot.node,
     PersistentPty.node,
     ToolOutput.node,

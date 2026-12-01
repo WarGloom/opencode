@@ -8651,9 +8651,12 @@ describe("SessionDrain", () => {
     yield* tools.started
 
     const first = yield* drain({ timeout: "600 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    // A second caller joins the same drain instead of starting another.
+    const second = yield* drain({ timeout: "5 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
     yield* TestClock.adjust(SessionDrain.POLL)
     const waiting = yield* Fiber.join(first)
     expect(waiting).toMatchObject({ state: "draining", inFlight: [{ sessionID, phase: "tools" }] })
+    expect((yield* Fiber.join(second)).id).toBe(waiting.id)
 
     yield* tools.release
     expect(yield* drain({ id: waiting.id, timeout: "600 seconds" })).toEqual({ id: waiting.id, state: "drained", inFlight: [] })
@@ -8726,5 +8729,45 @@ describe("SessionDrain", () => {
     yield* TestClock.adjust(SessionDrain.LEASE)
     yield* Fiber.join(run)
     expect(s.requests).toHaveLength(3)
+  })
+
+  scenario("keeps a parent's tools in flight while a held child is not what they wait for", function* (s) {
+    const childID = Session.ID.make("ses_runner_drain_background_child")
+    yield* insertSession(childID, sessionID)
+    yield* s.admit("Echo while a child works")
+    yield* s.llm.push(TestLLM.toolCall("call-busy", "echo", { text: "busy" }), TestLLM.text("Parent done", "text-busy"))
+    const tools = yield* s.blockTools()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+
+    const first = yield* drain({ timeout: "600 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+    // A background child, started outside the parent's step, reaches its boundary and is held.
+    yield* s.session.prompt({ sessionID: childID, text: "Background work", resume: false })
+    const child = yield* s.session.resume(childID).pipe(Effect.forkChild)
+    yield* TestClock.adjust(SessionDrain.POLL)
+    expect(yield* Fiber.join(first)).toMatchObject({ state: "draining", inFlight: [{ sessionID, phase: "tools" }] })
+    expect(s.requests).toHaveLength(1)
+
+    yield* tools.release
+    yield* TestClock.adjust(SessionDrain.LEASE)
+    yield* s.llm.push(TestLLM.text("Child done", "text-background-child"))
+    yield* Fiber.join(run)
+    yield* Fiber.join(child)
+  })
+
+  scenario("lets a user stop a held step without asking the model", function* (s) {
+    expect(yield* drain({ timeout: "600 seconds" })).toMatchObject({ state: "drained", inFlight: [] })
+    yield* s.admit("Held before its first step")
+    yield* s.llm.push(TestLLM.text("Must not run", "text-held"))
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    // The step waits at its boundary; the stop ends that wait like any other.
+    yield* Effect.yieldNow
+    expect(yield* SessionExecution.Service.use((execution) => execution.isActive(sessionID))).toBe(true)
+    yield* s.session.interrupt(sessionID)
+    const exit = yield* Fiber.await(run)
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    expect(yield* SessionExecution.Service.use((execution) => execution.isActive(sessionID))).toBe(false)
+    yield* TestClock.adjust(SessionDrain.LEASE)
+    expect(s.requests).toHaveLength(0)
   })
 })
