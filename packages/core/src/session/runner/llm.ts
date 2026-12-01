@@ -266,7 +266,7 @@ const layer = Layer.effect(
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
         hooked = false
-        const result = yield* drains.step({ sessionID, parentID: next.context.session.parentID }, (held) =>
+        const result = yield* drains.step({ sessionID }, (held) =>
           held
             ? prepareContext(sessionID).pipe(
                 Effect.flatMap(context.load),
