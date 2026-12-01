@@ -10,6 +10,17 @@ pub fn server_info() -> Call<ServerInfoOutput> {
     Call::new("GET", "/api/info".to_owned(), Reply::Json, 200, &[400, 401])
 }
 
+/// `POST /api/drain` (`drain`)
+pub fn server_drain(input: &ServerDrainInput) -> Call<ServerDrainOutput> {
+    let mut call = Call::new("POST", "/api/drain".to_owned(), Reply::Json, 200, &[400, 401]);
+    call.object();
+    call.field("timeout", &input.timeout);
+    if let Some(value) = &input.id {
+        call.field("id", value);
+    }
+    call
+}
+
 /// `POST /api/pair` (`pair`)
 pub fn server_pair() -> Call<ServerPairOutput> {
     Call::new("POST", "/api/pair".to_owned(), Reply::Json, 200, &[400, 401, 403])
@@ -326,7 +337,7 @@ pub fn session_synthetic(input: &SessionSyntheticInput) -> Call<SessionSynthetic
 
 /// `POST /api/session/:sessionID/shell` (`shell`)
 pub fn session_shell(input: &SessionShellInput) -> Call<()> {
-    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404, 409, 503]);
+    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404, 503]);
     call.path = format!("/api/session/{}/shell", call.param(&input.session_id));
     call.object();
     if let Some(value) = &input.id {
@@ -573,14 +584,39 @@ pub fn experimental_session_export(input: &ExperimentalSessionExportInput) -> Ca
 }
 
 /// `POST /api/experimental/session/:sessionID/skill` (`skill`)
-pub fn experimental_session_skill(input: &ExperimentalSessionSkillInput) -> Call<()> {
-    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404, 409, 502]);
+pub fn experimental_session_skill(input: &ExperimentalSessionSkillInput) -> Call<ExperimentalSessionSkillOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Json, 200, &[400, 401, 403, 404, 409, 500, 502]);
     call.path = format!("/api/experimental/session/{}/skill", call.param(&input.session_id));
     call.object();
     call.field("id", &input.id);
+    if let Some(value) = &input.arguments {
+        call.field("arguments", value);
+    }
     if let Some(value) = &input.resume {
         call.field("resume", value);
     }
+    call
+}
+
+/// `GET /api/experimental/session/:sessionID/skill/activation` (`skillActivations`)
+pub fn experimental_session_skill_activations(
+    input: &ExperimentalSessionSkillActivationsInput,
+) -> Call<ExperimentalSessionSkillActivationsOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 404, 500]);
+    call.path = format!("/api/experimental/session/{}/skill/activation", call.param(&input.session_id));
+    call
+}
+
+/// `GET /api/experimental/session/:sessionID/skill/activation/:skillID` (`skillActivation`)
+pub fn experimental_session_skill_activation(
+    input: &ExperimentalSessionSkillActivationInput,
+) -> Call<ExperimentalSessionSkillActivationOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Json, 200, &[400, 401, 404, 500]);
+    call.path = format!(
+        "/api/experimental/session/{}/skill/activation/{}",
+        call.param(&input.session_id),
+        call.param(&input.skill_id)
+    );
     call
 }
 
@@ -2568,6 +2604,9 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
     }
     match name {
         "server.info" => Some((|| Ok(server_info().cast()))()),
+        "server.drain" => Some((|| {
+            Ok(server_drain(&ServerDrainInput { timeout: field(input, "timeout")?, id: field(input, "id")? }).cast())
+        })()),
         "server.pair" => Some((|| Ok(server_pair().cast()))()),
         "server.connect" => Some((|| Ok(server_connect(&ServerConnectInput { code: field(input, "code")? }).cast()))()),
         "location.get" => {
@@ -2876,7 +2915,21 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             Ok(experimental_session_skill(&ExperimentalSessionSkillInput {
                 session_id: field(input, "sessionID")?,
                 id: field(input, "id")?,
+                arguments: field(input, "arguments")?,
                 resume: field(input, "resume")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.skillActivations" => Some((|| {
+            Ok(experimental_session_skill_activations(&ExperimentalSessionSkillActivationsInput {
+                session_id: field(input, "sessionID")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.skillActivation" => Some((|| {
+            Ok(experimental_session_skill_activation(&ExperimentalSessionSkillActivationInput {
+                session_id: field(input, "sessionID")?,
+                skill_id: field(input, "skillID")?,
             })
             .cast())
         })()),

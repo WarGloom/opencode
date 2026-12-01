@@ -14,6 +14,7 @@ import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
 import { Environments } from "../../environments.js"
 import { SessionCwd } from "../cwd.js"
+import { SessionDrain } from "../drain.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
 import { CodeModeRepl } from "../../codemode/repl.js"
@@ -85,6 +86,7 @@ const layer = Layer.effect(
     const repl = yield* CodeModeRepl.Service
     const mediaLimits = yield* MediaLimit.Service
     const signatures = yield* ThinkingSignature.Service
+    const drains = yield* SessionDrain.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -163,7 +165,7 @@ const layer = Layer.effect(
               if (pending._tag === "Control") {
                 const inputID = pending.item.id
                 const compacted = yield* restore(
-                  Effect.gen(function* () {
+                  drains.step({ sessionID }, () => Effect.gen(function* () {
                     yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
                     const model = yield* context.resolveModel(selected.session, {
@@ -186,7 +188,7 @@ const layer = Layer.effect(
                     })
                     if (result.status === "completed") mediaLimits.clearSession(sessionID)
                     return result
-                  }).pipe(
+                  })).pipe(
                     Effect.catch((error) =>
                       bus.publish(SessionEvent.Compaction.Failed, {
                         sessionID,
@@ -264,10 +266,18 @@ const layer = Layer.effect(
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
         hooked = false
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
-        if (continuing === "compaction-vetoed") return DrainResult.Complete()
+        const result = yield* drains.step({ sessionID, parentID: next.context.session.parentID }, (held) =>
+          held
+            ? prepareContext(sessionID).pipe(
+                Effect.flatMap(context.load),
+                Effect.flatMap((loaded) => runStep(loaded, step, input.interruption, input.stopReason)),
+              )
+            : runStep(next.context, step, input.interruption, input.stopReason),
+        )
+        if (result === "compaction-vetoed") return DrainResult.Complete()
+        // A step held by a drain reloads its context: input may have arrived while it waited.
         step++
-        at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
+        at = result ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
       }
     })
@@ -418,6 +428,7 @@ const layer = Layer.effect(
             isLocationClosed: lifecycle.isClosed,
             interruption,
             stopReason,
+            phase: (phase) => drains.phase(sessionID, phase),
             // Flag off sees exactly the daemon ticket, as on dev.
             handoffPrepared: () => pty.handoffPrepared() || (flags.current().full_codemode.enabled && handoff.active()),
             sessionID,
@@ -738,5 +749,6 @@ export const node = makeLocationNode({
     ToolOutput.node,
     Database.node,
     Credential.node,
+    SessionDrain.node,
   ],
 })

@@ -1514,6 +1514,8 @@ declare module "opencode:plugin" {
         }
       }
       subagent_depth?: number
+      subagent_job_reminder_minutes?: number
+      subagent_job_lead_note_minutes?: number
       location_idle_timeout?: string | false
       machine_relays?: string[] | false
       policies?: Array<{
@@ -3072,6 +3074,7 @@ declare module "opencode:plugin" {
 
   export type PromptInputSkillAttachment = {
     id: SkillID
+    arguments?: string
     mention?: PromptMention
   }
 
@@ -3084,6 +3087,7 @@ declare module "opencode:plugin" {
   export type PromptSkillAttachment = {
     id: SkillID
     name: SkillName
+    arguments?: string
     text?: string
     mention?: PromptMention
   }
@@ -3236,6 +3240,15 @@ declare module "opencode:plugin" {
 
   export type RpcOutput = {
     output?: unknown
+  }
+
+  export type ServerDrain = {
+    id: string
+    state: "draining" | "drained" | "expired"
+    inFlight: Array<{
+      sessionID: SessionID
+      phase: "streaming" | "tools"
+    }>
   }
 
   export type ServerInfo = {
@@ -3650,6 +3663,7 @@ declare module "opencode:plugin" {
     text: string
     description?: string
     metadata?: Record<string, unknown>
+    origin?: "subagent-report"
   }
 
   export type SessionInboxUser = {
@@ -3902,9 +3916,53 @@ declare module "opencode:plugin" {
       created: number
     }
     type: "skill"
+    activationID?: SkillActivationID
+    agent?: AgentID
+    source?: SessionMessageSkillActivationSource
     skill: SkillID
     name: SkillName
+    definition?: SkillInfo
+    arguments?: string
+    revision?: string
     text: string
+  }
+
+  export type SessionMessageSkillActivation = {
+    activationID: SkillActivationID
+    sessionID: SessionID
+    agent: AgentID
+    source: SessionMessageSkillActivationSource
+    skill: SkillInfo
+    arguments?: string
+    revision: string
+    content: string
+    metadata: Record<string, unknown>
+  }
+
+  export type SessionMessageSkillActivationSource = {
+    kind: "session"
+    messageID: SessionMessageID
+  } | {
+    kind: "prompt"
+    messageID: SessionMessageID
+    selectionIndex: number | "Infinity" | "-Infinity" | "NaN"
+  } | {
+    kind: "tool"
+    messageID: SessionMessageID
+    callID: string
+  }
+
+  export type SessionMessageSkillActivationSource1 = {
+    kind: "session"
+    messageID: SessionMessageID
+  } | {
+    kind: "prompt"
+    messageID: SessionMessageID
+    selectionIndex: number | "NaN" | "Infinity" | "-Infinity"
+  } | {
+    kind: "tool"
+    messageID: SessionMessageID
+    callID: string
   }
 
   export type SessionMessageSynthetic = {
@@ -4076,9 +4134,14 @@ declare module "opencode:plugin" {
 
   export type SessionSkillActivated = _Event2<"session.skill.activated", {
     sessionID: SessionID
-    id: SkillID
-    name: SkillName
-    text: string
+    activationID: SkillActivationID
+    agent: AgentID
+    source: SessionMessageSkillActivationSource1
+    skill: SkillInfo
+    arguments?: string
+    revision: string
+    content: string
+    metadata: Record<string, unknown>
   }>
 
   export type SessionStatsActivity = {
@@ -4191,6 +4254,7 @@ declare module "opencode:plugin" {
   export type SessionStructuredError = {
     type: string
     message: string
+    kind?: "primary" | "compaction" | "title" | "generate"
     status?: number
     response?: {
       body: string
@@ -4354,6 +4418,8 @@ declare module "opencode:plugin" {
       completed?: number
     }
   }
+
+  export type SkillActivationID = string
 
   export type SkillID = string
 
@@ -5463,8 +5529,16 @@ declare module "opencode:plugin" {
         skill: (input: {
           sessionID: string
           id: SkillID
+          arguments?: string | null
           resume?: boolean | null
-        }) => Promise<void>
+        }) => Promise<SessionMessageSkillActivation>
+        skillActivation: (input: {
+          sessionID: string
+          skillID: string
+        }) => Promise<SessionMessageSkillActivation>
+        skillActivations: (input: {
+          sessionID: string
+        }) => Promise<SessionMessageSkillActivation[]>
         stats: (input?: {
           from?: number
           to?: number
@@ -5769,6 +5843,7 @@ declare module "opencode:plugin" {
       }) => Promise<{
         location: LocationPublicRef
         data: PluginInfo[]
+        ready: boolean
       }>
       update: (input: {
         location?: { directory?: string }
@@ -5874,6 +5949,10 @@ declare module "opencode:plugin" {
       connect: (input: {
         code: string
       }) => Promise<PairingSession>
+      drain: (input: {
+        timeout: number
+        id?: string
+      }) => Promise<ServerDrain>
       info: (input?: {}) => Promise<ServerInfo>
       pair: (input?: {}) => Promise<PairingCode>
     }
