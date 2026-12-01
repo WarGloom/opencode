@@ -20718,6 +20718,16 @@
                 "minimum": 0,
                 "maximum": 9007199254740991
               },
+              "subagent_job_reminder_minutes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "subagent_job_lead_note_minutes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
               "location_idle_timeout": {
                 "anyOf": [
                   {
