@@ -31,6 +31,7 @@ import { Mcp } from "../mcp/index.js"
 import { Session } from "../session.js"
 import { InstructionEntry } from "../session/instruction-entry.js"
 import { SessionEnvironment } from "../session/environment.js"
+import { SessionMessagePage } from "../session/message-page.js"
 import { SubagentAdmission } from "../session/subagent-admission.js"
 import { SubagentAdmissionRun } from "../session/subagent-admission-run.js"
 import { PersistentPty } from "../persistent-pty.js"
@@ -610,6 +611,9 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
             remove: editor.remove,
           })
         }),
+    },
+    message: {
+      list: (input) => SessionMessagePage.list(input, sessions.messages),
     },
     permission: {
       hook: (name, callback) => hooks.register("permission", name, callback),

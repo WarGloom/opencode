@@ -54,6 +54,8 @@ export interface Context {
   }
   readonly integration: IntegrationDomain
   readonly mcp: MCPDomain
+  /** Every stored message of a Session, filterable by type; unlike `session.context`, compaction does not cut it. */
+  readonly message: Pick<OpenCodeClient["message"], "list">
   readonly model: ModelDomain
   /** @deprecated Use `experimental.generate.text`. */
   readonly generate: Pick<ExperimentalGenerateApi, "text">
