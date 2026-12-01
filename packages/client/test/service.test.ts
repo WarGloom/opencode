@@ -214,6 +214,37 @@ test("signals an unresponsive registered service process", async () => {
   expect(await Bun.file(registration).exists()).toBe(false)
 })
 
+test("a draining stop polls until nothing is in flight, then signals", async () => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const process = fixture.spawn("drain")
+  await fixture.waitForFile()
+
+  await run(stop({ file: registration, drain: 600 }))
+  await process.exited
+  expect(await Bun.file(registration + ".drain").text()).toBe(
+    JSON.stringify({ timeout: 600 }) + "\n" + JSON.stringify({ timeout: 600, id: "drain-1" }) + "\n",
+  )
+  expect(await fixture.signal()).toBe(stopSignal)
+  expect(await Bun.file(registration).exists()).toBe(false)
+})
+
+test("a draining stop leaves the service running when its steps outlast the limit or it cannot drain", async () => {
+  for (const [mode, message] of [
+    ["drain-expired", "still in flight after 5s, so the background server (pid PID) was not stopped and keeps serving:\n  ses_busy receiving a model response"],
+    ["compatible", "The background server (pid PID) does not support draining; it was not stopped."],
+  ] as const) {
+    await using fixture = await serviceFixture()
+    const registration = fixture.registration
+    const existing = fixture.spawn(mode)
+    await fixture.waitForFile()
+
+    await expect(run(stop({ file: registration, drain: 5 }))).rejects.toThrow(message.replace("PID", String(existing.pid)))
+    expect(await fixture.signal()).toBeUndefined()
+    expect(await status((await Bun.file(registration).json()).url)).toMatchObject({ pid: existing.pid })
+  }
+})
+
 test("stop escalates when the registration disappears before the process exits", async () => {
   await using fixture = await serviceFixture()
   const registration = fixture.registration

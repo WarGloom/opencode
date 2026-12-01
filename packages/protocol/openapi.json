@@ -48,6 +48,58 @@
         "summary": "Get server info"
       }
     },
+    "/api/drain": {
+      "post": {
+        "tags": ["server"],
+        "operationId": "server.drain",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "ServerDrain",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerDrain"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Stop starting model steps and wait for the steps in flight, so the server can be stopped without cutting a model response. Answers within a few seconds; repeat the request with the returned id until the state is drained or expired. Once drained, new steps stay held until the server stops, or until no request arrives for 30 seconds. An expired drain releases them and the server keeps serving.",
+        "summary": "Drain model steps",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerDrainInput"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
     "/api/pair": {
       "post": {
         "tags": ["server"],
@@ -27177,6 +27229,52 @@
           }
         },
         "required": ["_tag", "type", "message"],
+        "additionalProperties": false
+      },
+      "ServerDrain": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": ["draining", "drained", "expired"]
+          },
+          "inFlight": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sessionID": {
+                  "$ref": "#/components/schemas/Session.ID"
+                },
+                "phase": {
+                  "type": "string",
+                  "enum": ["streaming", "tools"]
+                }
+              },
+              "required": ["sessionID", "phase"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["id", "state", "inFlight"],
+        "additionalProperties": false
+      },
+      "ServerDrainInput": {
+        "type": "object",
+        "properties": {
+          "timeout": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["timeout"],
         "additionalProperties": false
       },
       "ServerInfo": {

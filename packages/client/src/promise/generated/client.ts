@@ -1,5 +1,7 @@
 import type {
   ServerInfoOutput,
+  ServerDrainInput,
+  ServerDrainOutput,
   ServerPairOutput,
   ServerConnectInput,
   ServerConnectOutput,
@@ -545,6 +547,18 @@ export function make(options: ClientOptions) {
       info: (requestOptions?: RequestOptions) =>
         request<ServerInfoOutput>(
           { method: "GET", path: `/api/info`, successStatus: 200, declaredStatuses: [400, 401], empty: false },
+          requestOptions,
+        ),
+      drain: (input: ServerDrainInput, requestOptions?: RequestOptions) =>
+        request<ServerDrainOutput>(
+          {
+            method: "POST",
+            path: `/api/drain`,
+            body: { timeout: input["timeout"], id: input["id"] },
+            successStatus: 200,
+            declaredStatuses: [400, 401],
+            empty: false,
+          },
           requestOptions,
         ),
       pair: (requestOptions?: RequestOptions) =>

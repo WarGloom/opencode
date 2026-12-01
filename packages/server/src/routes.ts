@@ -40,6 +40,7 @@ import { Machines } from "@opencode/core/machine/machines"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
 import { ModelsDev } from "@opencode/core/models-dev"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { Automation } from "@opencode/core/automation"
 import { PluginUpdate } from "@opencode/core/plugin/update"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
@@ -111,6 +112,8 @@ const applicationServiceNodes = [
   LocationServiceMap.node,
   LocationActivity.node,
   SessionRestart.node,
+  // Shared by the drain route and every Location's runner, which holds new steps while a drain is engaged.
+  SessionDrain.node,
   Automation.node,
   // Read by the blob route.
   BlobStore.node,

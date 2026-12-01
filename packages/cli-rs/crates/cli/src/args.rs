@@ -308,6 +308,7 @@ const LOGIN: &[Param] = &[
 const MCP_NAME: &str = "Name of the MCP server";
 const MACHINE_NAME: &str = "Name of the machine";
 const KEY: &str = "Service setting or env";
+const DRAIN: &str = "First wait up to N seconds for model steps in flight to finish, starting no new one; if they do not, keep the server running and fail";
 
 pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
     .globals(&[PRINT_LOGS])
@@ -493,9 +494,9 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
         ]),
         Spec::new("service", "Manage the background server").commands(&[
             Spec::new("start", "Start the background server"),
-            Spec::new("restart", "Restart the background server"),
+            Spec::new("restart", "Restart the background server").params(&[Param::Flag(int("drain", DRAIN))]),
             Spec::new("status", "Show background server status"),
-            Spec::new("stop", "Stop the background server"),
+            Spec::new("stop", "Stop the background server").params(&[Param::Flag(int("drain", DRAIN))]),
             Spec::new("get", "Get service configuration")
                 .params(&[Param::Arg(optional("key", KEY)), Param::Arg(optional("name", "Environment variable name"))]),
             Spec::new("set", "Set service configuration").params(&[
@@ -918,9 +919,14 @@ pub struct ServiceArgs {
 #[derive(Debug)]
 pub enum ServiceCommand {
     Start,
-    Restart,
+    /// `drain`: seconds to wait for model steps in flight first.
+    Restart {
+        drain: Option<i64>,
+    },
     Status,
-    Stop,
+    Stop {
+        drain: Option<i64>,
+    },
     Get(ServiceGetArgs),
     Set(ServiceSetArgs),
     Unset(ServiceUnsetArgs),
@@ -1156,9 +1162,9 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
             command: match rest {
                 [] => None,
                 ["start"] => Some(ServiceCommand::Start),
-                ["restart"] => Some(ServiceCommand::Restart),
+                ["restart"] => Some(ServiceCommand::Restart { drain: v.int("drain") }),
                 ["status"] => Some(ServiceCommand::Status),
-                ["stop"] => Some(ServiceCommand::Stop),
+                ["stop"] => Some(ServiceCommand::Stop { drain: v.int("drain") }),
                 ["get"] => Some(ServiceCommand::Get(ServiceGetArgs { key: v.string("key"), name: v.string("name") })),
                 ["set"] => Some(ServiceCommand::Set(ServiceSetArgs {
                     key: v.text("key"),
