@@ -70,6 +70,8 @@ type Drain = {
   readonly deadline: number
   lease: number
   state: Status["state"]
+  /** A caller read `drained` and may be stopping the server now, so held steps stay held until the stop or the lease. */
+  reported: boolean
   inFlight: ReadonlyArray<InFlight>
   readonly released: Deferred.Deferred<void>
 }
@@ -119,9 +121,10 @@ export const layer = Layer.effect(
       while (true) {
         const signal = changed
         const now = yield* Clock.currentTimeMillis
-        // A drained drain is checked again: a step left out for its held child can start streaming in a retry.
+        // A drained drain is checked again: a step left out for its held child can start streaming in a retry. Once a
+        // caller read `drained` it stays drained, so the stop it is sending does not meet released steps.
         drain.inFlight = pending()
-        const state = drain.inFlight.length === 0 ? "drained" : "draining"
+        const state = drain.inFlight.length === 0 || drain.reported ? "drained" : "draining"
         if (state !== drain.state) {
           drain.state = state
           notify()
@@ -214,6 +217,7 @@ export const layer = Layer.effect(
             deadline: now + Duration.toMillis(Duration.fromInputUnsafe(input.timeout)),
             lease: now + Duration.toMillis(LEASE),
             state: "draining",
+            reported: false,
             inFlight: pending(),
             released: Deferred.makeUnsafe<void>(),
           }
@@ -221,6 +225,7 @@ export const layer = Layer.effect(
           yield* supervise(drain).pipe(Effect.forkIn(scope))
         } else drain.lease = now + Duration.toMillis(LEASE)
         yield* settled(drain).pipe(Effect.timeoutOption(POLL))
+        if (drain.state === "drained") drain.reported = true
         return status(drain)
       }),
     })
