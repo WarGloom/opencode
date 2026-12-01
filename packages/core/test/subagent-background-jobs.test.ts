@@ -3,9 +3,10 @@ import path from "path"
 import { TestLLM } from "@opencode/ai/testing"
 import { Job } from "@opencode/core/job"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { SessionDrain } from "@opencode/core/session/drain"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Tool } from "@opencode/core/tool"
-import { Deferred, Effect, Schema } from "effect"
+import { Deferred, Effect, Fiber, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import type { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { admissionFixtureWithConfig, admissionTests } from "./fixture/subagent-admission"
@@ -272,5 +273,58 @@ admissionTests.effect("disables both notices with zero without releasing the hel
     expect(yield* held.leadNotes).toEqual([])
     expect(yield* held.sessions.inbox(held.parent.id)).toEqual([])
     expect((yield* held.subagent.get({ run: held.run }))?.status).toBe("running")
+  }),
+)
+
+admissionTests.effect("a plugin's foreground wait on a held child stops counting its caller's step as in flight", () =>
+  Effect.gen(function* () {
+    const { sessions, host, input, parent, llm } = yield* admissionFixtureWithConfig()
+    const subagent = host.experimental.subagent
+    const drains = yield* SessionDrain.Service
+    const locations = yield* LocationServiceMap.Service
+    const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+    const entered = yield* Deferred.make<void>()
+    // A plugin tool that waits for its child through the plugin's own runtime, outside the parent's step fibers.
+    yield* registry.transform((editor) =>
+      editor.add({
+        name: "delegate",
+        description: "Wait for a delegated child",
+        input: Schema.Struct({}),
+        execute: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+      }),
+    )
+    yield* sessions.setPermissions({
+      sessionID: parent.id,
+      permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }],
+    })
+    // A titled Session asks the model for nothing but its turn.
+    yield* sessions.rename({ sessionID: parent.id, title: "Foreground delegation" })
+    yield* llm.push(TestLLM.toolCall("call-delegate", "delegate", {}))
+    yield* sessions.prompt({ sessionID: parent.id, text: "Delegate and wait", resume: false })
+    yield* sessions.resume(parent.id).pipe(Effect.forkScoped)
+    yield* Deferred.await(entered)
+    const poll = (id?: string) =>
+      Effect.gen(function* () {
+        const request = yield* drains.request({ id, timeout: "600 seconds" }).pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* TestClock.adjust(SessionDrain.POLL)
+        return yield* Fiber.join(request)
+      })
+    const { id } = yield* poll()
+
+    const prepared = yield* subagent.prepare({ ...input, admissionID: "foreground-wait", target: { kind: "create" } })
+    const started = yield* subagent.start({
+      admissionID: prepared.admissionID,
+      prompt: { text: "Delegated work" },
+      delivery: "queue",
+      mode: "background",
+      completion: "parent",
+    })
+    if (!started.run) throw new Error("Native start omitted its run reference")
+    // A background observer's wait names no caller: the parent's tool is still work in flight.
+    yield* subagent.wait({ run: started.run }).pipe(Effect.forkScoped({ startImmediately: true }))
+    expect(yield* poll(id)).toMatchObject({ state: "draining", inFlight: [{ sessionID: parent.id, phase: "tools" }] })
+    // The foreground wait names the parent, so the held child is what the parent's step waits for.
+    yield* subagent.wait({ run: started.run, caller: parent.id }).pipe(Effect.forkScoped({ startImmediately: true }))
+    expect(yield* poll(id)).toEqual({ id, state: "drained", inFlight: [] })
   }),
 )

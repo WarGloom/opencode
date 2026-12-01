@@ -105,6 +105,11 @@ export interface Receipt {
 export interface WaitInput {
   readonly run: RunRef
   readonly timeout?: number
+  /**
+   * The Session whose tool call waits for the run. While the wait lasts and the child is held at a step boundary, a
+   * drain before a server stop does not wait for that Session's step. Pass it only from a tool call that waits.
+   */
+  readonly caller?: Session.ID
 }
 
 export interface WaitResult {
