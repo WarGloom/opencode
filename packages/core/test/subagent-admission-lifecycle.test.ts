@@ -1,6 +1,6 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Scope, Exit } from "effect"
-import { LanguageModel } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
 import { LLMClient } from "@opencode/ai/route"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
@@ -263,6 +263,36 @@ describe("subagent admission lifecycle", () => {
     expect((yield* host.experimental.subagent.wait({ run }).pipe(Effect.timeout("2 seconds"))).receipt).toMatchObject({ status: "completed", run })
     const synthetic = (yield* sessions.context(prepared.childSessionID)).filter((message) => message.type === "synthetic")
     expect(synthetic.map((message) => message.type === "synthetic" && message.text)).toEqual([expect.stringContaining("descendant result"), "recovery"])
+  }))
+
+  it.live("reports the outcome of a continuation that runs after the delegated run failed", () => Effect.gen(function* () {
+    // given
+    const { sessions, host, input, parent, llm } = yield* admissionFixture
+    yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+    const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "continue-after-failure", target: { kind: "create" } })
+    yield* llm.push(TestLLM.failAfter(new AIError({ reason: new InvalidRequestError({ message: "Individual quota reached" }) })))
+    // A runtime fallback continues the child after its run failed, before the job observes the settled child.
+    const execution = yield* SessionExecution.Service
+    const recovery = execution.recovery
+    let continued = false
+    const observer = spyOn(execution, "recovery").mockImplementation((sessionID, generation) => Effect.gen(function* () {
+      const [newest] = yield* sessions.messages({ sessionID, order: "desc", limit: 1 }).pipe(Effect.orDie)
+      if (!continued && sessionID === prepared.childSessionID && newest?.type === "idle") {
+        continued = true
+        yield* sessions.prompt({ sessionID, text: "Continue the existing task after the model failure." })
+      }
+      return yield* recovery(sessionID, generation)
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => observer.mockRestore()))
+
+    // when
+    const started = yield* host.experimental.subagent.start({ admissionID: prepared.admissionID, prompt: { text: "inspect" }, delivery: "queue", mode: "background", completion: "none" })
+    if (!started.run) throw new Error("Native start omitted its run")
+    const final = yield* host.experimental.subagent.wait({ run: started.run }).pipe(Effect.timeout("2 seconds"))
+
+    // then
+    expect(continued).toBe(true)
+    expect(final.receipt).toMatchObject({ status: "completed", run: started.run, output: "Review complete" })
   }))
 
   for (const scenario of ["ordinary", "cancel", "dispose", "decline", "throw", "stale", "newer", "public-spoof", "pending-user", "late-report", "queued-report"] as const) {

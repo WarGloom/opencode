@@ -441,6 +441,12 @@ const make = Effect.gen(function* () {
             abandoned._tag === "Failure"
               ? Exit.fail(abandoned.failure)
               : yield* sessions.resume(recovery.childSessionID).pipe(Effect.exit)
+          // The idle that closed a failed resume. A coordinator can start the next run before the resume returns.
+          const failedIdle = Exit.isFailure(resumed)
+            ? (yield* sessions.messages({ sessionID: recovery.childSessionID, order: "desc", limit: 20 })).find(
+                (message) => message.type === "idle",
+              )?.id
+            : undefined
           let recovered = abandoned._tag === "Success" && abandoned.success === "committed"
           // Prompts already woken once for a finished run: a second unread outcome is final, not another wake.
           const rewoken = new Set<SessionMessage.ID>()
@@ -477,8 +483,15 @@ const make = Effect.gen(function* () {
                   }
                   const info = yield* jobs.get(recovery.childSessionID)
                   const child = yield* sessions.get(recovery.childSessionID)
+                  const failedAt = messages.findIndex((message) => message.id === failedIdle)
+                  // A run that answered after the failed resume, such as a model fallback's continuation, decides the outcome.
+                  const answered =
+                    failedIdle !== undefined &&
+                    assistant !== undefined &&
+                    (failedAt === -1 || messages.indexOf(assistant) < failedAt)
                   const resumeFailed =
                     !recovered &&
+                    !answered &&
                     Exit.isFailure(resumed) &&
                     (generation === undefined || (revisions.get(generation) ?? 0) === revision)
                   // A plugin generation is still open, so a prompt admitted for it that the finished run left unread had
