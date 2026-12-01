@@ -114,17 +114,17 @@ export const layer = Layer.effect(
       while (true) {
         const signal = changed
         const now = yield* Clock.currentTimeMillis
-        if (drain.state === "draining") {
-          drain.inFlight = pending()
-          if (drain.inFlight.length === 0) {
-            drain.state = "drained"
-            notify()
-            continue
-          }
-          if (now >= drain.deadline) {
-            drain.state = "expired"
-            return release(drain)
-          }
+        // A drained drain is checked again: a step left out for its held child can start streaming in a retry.
+        drain.inFlight = pending()
+        const state = drain.inFlight.length === 0 ? "drained" : "draining"
+        if (state !== drain.state) {
+          drain.state = state
+          notify()
+          continue
+        }
+        if (state === "draining" && now >= drain.deadline) {
+          drain.state = "expired"
+          return release(drain)
         }
         if (now >= drain.lease) return release(drain)
         const wake = Math.min(drain.state === "draining" ? drain.deadline : drain.lease, drain.lease)
