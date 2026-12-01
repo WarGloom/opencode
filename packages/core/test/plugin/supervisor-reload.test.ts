@@ -9,6 +9,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Config } from "@opencode/core/config"
 import { Integration } from "@opencode/core/integration"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Npm } from "@opencode/util/npm"
 import { Bus } from "@opencode/core/bus"
@@ -250,6 +251,37 @@ describe("PluginSupervisor reload", () => {
       }),
     )
   })
+
+  it.live("watches a configured plugin directory without the directories that hold no entrypoint", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const root = path.join(directory.path, "external/greeter")
+      const helper = path.join(root, "lib/helper.ts")
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(root, "index.ts"), 'export { default } from "./lib/helper.ts"')
+        await Bun.write(helper, greeter("greet"))
+        await Bun.write(path.join(root, "cache/deep/state.json"), "{}")
+        await Bun.write(path.join(directory.path, ".opencode/opencode.json"), JSON.stringify({ plugins: [root] }))
+      })
+      const watcher = yield* Watcher.Test
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const subscriptions = yield* watcher.subscriptions()
+        expect(subscriptions).toContainEqual({
+          path: root,
+          type: "directory",
+          ignore: [...FSUtil.ignoreGlobs, path.join(root, "cache"), path.join(root, "lib")].toSorted(),
+        })
+        // Code under a skipped directory still reloads through the module's own file watch.
+        expect(subscriptions).toContainEqual({ path: helper, type: "file" })
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+      )
+    }),
+  )
 
   it.live("keeps the running generation when an updated local plugin fails to import", () =>
     Effect.gen(function* () {
