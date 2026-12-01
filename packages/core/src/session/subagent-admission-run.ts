@@ -17,6 +17,7 @@ import { Context, Effect, Layer, Schema } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
 import { Job } from "../job.js"
 import { Session } from "../session.js"
+import { SessionDrain } from "./drain.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentAdmission } from "./subagent-admission.js"
 import { SubagentAdmissionSkills } from "./subagent-admission-skills.js"
@@ -53,6 +54,7 @@ export const make = Effect.gen(function* () {
   const sessions = yield* Session.Service
   const inbox = yield* SessionInbox.Service
   const jobs = yield* Job.Service
+  const drains = yield* SessionDrain.Service
   const subagents = yield* SubagentJob.Service
   const steer = yield* SubagentSteer.make
   const acceptSkills = yield* SubagentAdmissionSkills.make
@@ -140,15 +142,19 @@ export const make = Effect.gen(function* () {
     yield* subagents.background(recovery)
     return SubagentAdmission.receipt(running)
   })
-  const wait = Effect.fn(function* (pluginID: string, input: { readonly run: RunRef; readonly timeout?: number }) {
+  const wait = Effect.fn(function* (pluginID: string, input: WaitInput) {
     const entry = yield* requireEntry(pluginID, { run: input.run })
     if (entry.status !== "running")
       return { receipt: SubagentAdmission.receipt(entry), timedOut: entry.status === "accepted" }
-    const result = yield* jobs.wait({
-      id: input.run.childSessionID,
-      generation: input.run.generation,
-      timeout: input.timeout,
-    })
+    const result = yield* drains.awaiting(
+      input.run.childSessionID,
+      jobs.wait({
+        id: input.run.childSessionID,
+        generation: input.run.generation,
+        timeout: input.timeout,
+      }),
+      input.caller,
+    )
     const info = result.info && (yield* subagents.settle(result.info))
     return yield* admissions.serialized(
       Effect.gen(function* () {
@@ -397,5 +403,6 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.lo
     SessionInbox.node,
     Job.node,
     SubagentJob.node,
+    SessionDrain.node,
   ],
 })
