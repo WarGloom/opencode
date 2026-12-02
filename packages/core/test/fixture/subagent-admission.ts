@@ -49,7 +49,7 @@ export const admissionTests = testEffect(
     Global.node.replace(tempGlobalLayer),
     offlineModels,
     Watcher.node.replace(Watcher.configured({ enabled: false })),
-    LayerNodePlatform.llmClient.replace(llmLayer),
+    LayerNodePlatform.aiClient.replace(llmLayer),
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
       resolve: () => Effect.succeed(SessionRunnerModel.resolved(

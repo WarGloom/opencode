@@ -1,9 +1,8 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Scope, Exit } from "effect"
-import { AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
-import { LLMClient } from "@opencode/ai/route"
+import { AI, AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -136,7 +135,7 @@ describe("subagent admission lifecycle", () => {
           Global.node.replace(tempGlobalLayer),
           offlineModels,
           Watcher.node.replace(Watcher.configured({ enabled: false })),
-          LayerNodePlatform.llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
+          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(llm)))),
           SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
             resolve: () => Effect.succeed(SessionRunnerModel.resolved(
