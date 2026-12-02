@@ -1,10 +1,8 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Exit, Layer, Scope } from "effect"
 import { LanguageModel } from "@opencode/ai/effect"
-import { LLMClient } from "@opencode/ai/route"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -41,7 +39,6 @@ describe("subagent steer restart", () => {
         SubagentAdmissionStore.node.replace(Layer.succeed(SubagentAdmissionStore.Service, admissions)),
         Global.node.replace(tempGlobalLayer), offlineModels,
         Watcher.node.replace(Watcher.configured({ enabled: false })),
-        LayerNodePlatform.llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
         SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: () => Effect.succeed(SessionRunnerModel.resolved(
