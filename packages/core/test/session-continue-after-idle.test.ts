@@ -1,11 +1,10 @@
 import { describe, expect } from "bun:test"
-import { LanguageModel, LLMClient } from "@opencode/ai/effect"
+import { LanguageModel } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import { Bus } from "@opencode/core/bus"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Job } from "@opencode/core/job"
@@ -33,7 +32,6 @@ const model = SessionRunnerModel.resolved(
   { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
 )
 const it = testEffect(Layer.unwrap(Effect.gen(function* () {
-  const llm = yield* TestLLM.Test
   const interleave = { effect: Effect.void }
   return AppNodeBuilder.build(LayerNode.group([PluginHost.requirements, Plugin.node, SessionInbox.node, SessionExecution.node, Job.node]), [
     offlineModels,
@@ -43,7 +41,6 @@ const it = testEffect(Layer.unwrap(Effect.gen(function* () {
     ))),
     InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: false, global: false })),
     Location.node.replace(tempLocationLayer),
-    llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
       resolve: () => Effect.succeed(model),
