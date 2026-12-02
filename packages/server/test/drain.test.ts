@@ -2,7 +2,8 @@ import { expect } from "bun:test"
 import { App } from "@opencode/core/app"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { ModelsDev } from "@opencode/core/models-dev"
 import { Session } from "@opencode/core/session"
@@ -10,13 +11,13 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Agent } from "@opencode/schema/agent"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
-import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Context, Effect, Fiber, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
-import { LanguageModel, LLMClient } from "../../ai/src/effect"
+import { AI } from "../../ai/src/effect"
+import { LanguageModel } from "../../ai/src/effect"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
-import { TestLLM } from "../../ai/src/testing"
+import { TestAI, TestLLM } from "../../ai/src/testing"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -44,7 +45,7 @@ it.live(
         App.node.replace(App.node),
         ModelsDev.node.replace(ModelsDev.configured({ fetch: false })),
         Watcher.node.replace(Watcher.configured({ enabled: false })),
-        llmClient.replace(Layer.succeed(LLMClient.Service, llm)),
+        LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(llm)))),
         SessionRunnerModel.node.replace(
           Layer.succeed(SessionRunnerModel.Service, {
             select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
