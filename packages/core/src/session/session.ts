@@ -8,11 +8,13 @@ import { Skill } from "@opencode/schema/skill"
 import { Event } from "@opencode/schema/event"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Bus } from "../bus.js"
+import { CodeModeAgents } from "../codemode/agents.js"
 import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
 import { ShellResult } from "../shell/result.js"
 import {
   BusyError,
+  ClosedError,
   CompactionConflictError,
   InboxConflictError,
   NotFoundError,
@@ -52,6 +54,10 @@ export const make = Effect.fn("Session.make")(function* () {
     if (!session) return yield* new NotFoundError({ sessionID })
     return session
   })
+  const requireOpen = (session: SessionSchema.Info) =>
+    CodeModeAgents.isClosedWorker(session.id, session.metadata) || CodeModeAgents.isStopping(session.id)
+      ? Effect.fail(new ClosedError({ sessionID: session.id }))
+      : Effect.void
   const message = Effect.fn("Session.message")(function* (sessionID: SessionSchema.ID, messageID: SessionMessage.ID) {
     const stored = yield* store.message(messageID)
     return stored?.sessionID === sessionID ? stored.message : undefined
@@ -155,18 +161,23 @@ export const make = Effect.fn("Session.make")(function* () {
     Effect.uninterruptible,
   )
   const withPreparedPrompt = yield* SessionPromptAdmission.make
-  const prompt = Effect.fn("Session.prompt")(
-    (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
-      withPreparedPrompt({ ...input, sessionID }, (prepared) => Effect.uninterruptible(
+  const prompt = Effect.fn("Session.prompt")(function* (
+    sessionID: SessionSchema.ID,
+    input: PromptRequest,
+    onAccepted?: Effect.Effect<void>,
+  ) {
+    yield* requireOpen(yield* get(sessionID))
+    return yield* withPreparedPrompt({ ...input, sessionID }, (prepared) =>
+      Effect.uninterruptible(
         Effect.gen(function* () {
           const admitted = yield* prepared.publish()
           if (input.resume !== false) yield* execution.wake(sessionID)
-          // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
           if (onAccepted) yield* onAccepted
           return admitted
         }),
-      )),
-  )
+      ),
+    )
+  })
   const shell = Effect.fn("Session.shell")(function* (
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; command: string },
