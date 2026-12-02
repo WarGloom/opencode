@@ -26,11 +26,6 @@ export type Prepared = {
   }) => Effect.Effect<SessionInbox.User, PromptConflictError>
 }
 
-export type WithPreparedPrompt = <A, E, R>(
-  input: Request & { readonly sessionID: SessionSchema.ID },
-  use: (prepared: Prepared) => Effect.Effect<A, E, R>,
-) => Effect.Effect<A, unknown, R>
-
 export const make = Effect.gen(function* () {
   const bus = yield* Bus.Service
   const database = yield* Database.Service
@@ -78,3 +73,5 @@ export const make = Effect.gen(function* () {
     )
   }))
 })
+
+export type WithPreparedPrompt = Effect.Success<typeof make>
