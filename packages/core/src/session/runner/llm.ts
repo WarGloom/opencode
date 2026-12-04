@@ -11,7 +11,7 @@ import { CodeModeAgents } from "../../codemode/agents.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
-import { Environments } from "../../environment/environments.js"
+import { Environments } from "../../environments.js"
 import { SessionCwd } from "../cwd.js"
 import { SessionDrain } from "../drain.js"
 import { InstructionState } from "../instruction-state.js"
@@ -29,6 +29,7 @@ import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
+import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
 import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
@@ -69,6 +70,7 @@ const layer = Layer.effect(
     const cwd = yield* SessionCwd.make
     const pty = yield* PersistentPty.Service
     const drains = yield* SessionDrain.Service
+    const signatures = yield* ThinkingSignature.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -232,9 +234,9 @@ const layer = Layer.effect(
           held
             ? prepareContext(sessionID).pipe(
                 Effect.flatMap(context.load),
-                Effect.flatMap((loaded) => runStep(loaded, step, input.interruption)),
+                Effect.flatMap((loaded) => runStep(loaded, step, input.interruption, input.stopReason)),
               )
-            : runStep(next.context, step, input.interruption),
+            : runStep(next.context, step, input.interruption, input.stopReason),
         )
         if (result === "compaction-vetoed") return DrainResult.Complete()
         step++
@@ -257,12 +259,14 @@ const layer = Layer.effect(
       first: SessionContext.Loaded,
       step: number,
       interruption: DrainInput["interruption"],
+      stopReason: DrainInput["stopReason"],
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID)
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
+      let recoverSignature = true
       let recoverContinuation = true
       let retryAttempt: number | undefined
       let compactionVetoed = false
@@ -334,6 +338,7 @@ const layer = Layer.effect(
           .attempt({
             isLocationClosed: lifecycle.isClosed,
             interruption,
+            stopReason,
             phase: (phase) => drains.phase(sessionID, phase),
             handoffPrepared: pty.handoffPrepared,
             sessionID,
@@ -405,6 +410,11 @@ const layer = Layer.effect(
                     )
                 : Effect.succeed(false),
             ),
+            recoverSignature: Effect.sync(() => {
+              if (!recoverSignature) return false
+              signatures.reject(loaded.model)
+              return true
+            }),
           })
           .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
         retryAttempt = undefined
@@ -465,6 +475,9 @@ const layer = Layer.effect(
               assistantMessageID = SessionMessage.ID.create()
               if (compactionVetoed) return "compaction-vetoed" as const
             }),
+          RequireSignature: Effect.fnUntraced(function* () {
+            recoverSignature = false
+          }),
           RecoverFull: () =>
             Effect.sync(() => {
               recoverContinuation = false
@@ -591,6 +604,7 @@ export const node = makeLocationNode({
     PluginHooks.node,
     Job.node,
     SessionTitle.node,
+    ThinkingSignature.node,
     Snapshot.node,
     PersistentPty.node,
     ToolOutput.node,

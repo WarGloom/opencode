@@ -52,7 +52,6 @@ interface Input {
   readonly stopReason?: (reason: "user") => Effect.Effect<void>
   /** Told when the model response starts streaming and when only its tool calls remain. */
   readonly phase?: (phase: SessionDrain.Phase) => Effect.Effect<void>
-  /** Told when the model response starts streaming and when only its tool calls remain. */
   /** Whether this server is handing its process daemon over to the next one (see `PersistentPty.handoffPrepared`). */
   readonly handoffPrepared?: () => boolean
   readonly sessionID: SessionSchema.ID
@@ -244,6 +243,15 @@ export const make = Effect.gen(function* () {
             : false
         if (overflow === true || typeof overflow === "object") {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
+            sessionID: input.sessionID,
+            model: input.model.ref,
+            message: streamFailure?.message,
+          })
+          return Outcome.Compacted()
+        }
+
+        if (
+          !publisher.record().outputStarted &&
           streamFailure instanceof AIError &&
           streamFailure.details.kind === "invalid-reasoning" &&
           sendsEmptySignature(input.prepared.request, providerMetadataKey) &&
