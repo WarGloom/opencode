@@ -5,6 +5,7 @@ import jobMigration from "@opencode/core/database/migration/20261030054400_job"
 import { CodeModeJob } from "@opencode/core/codemode/job"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
+import { Bus } from "@opencode/core/bus"
 import type { Tool } from "@opencode/core/tool"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { JobTable } from "@opencode/core/job/sql"
@@ -17,11 +18,48 @@ import { eq, like } from "drizzle-orm"
 import { Cause, Deferred, Effect, Exit, Fiber, Ref, Scope } from "effect"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
+import { Event } from "@opencode/schema/job"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([Job.node, Database.node, Global.node])))
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([Job.node, Database.node, Bus.node, Global.node])))
 
 describe("Job", () => {
+  it.live("publishes a terminal update when recovery completes an orphaned durable row", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const terminal = yield* Deferred.make<unknown>()
+      yield* bus.listen((event) => event.type === Event.Updated.type
+        ? Deferred.succeed(terminal, event.data).pipe(Effect.asVoid)
+        : Effect.void)
+      const notificationID = SessionMessage.ID.create()
+      const sessionID = SessionSchema.ID.create()
+      const recovery = {
+        kind: "codemode" as const,
+        sessionID,
+        jobID: "job_recovered",
+      }
+      yield* db.insert(JobTable).values({
+        notification_id: notificationID,
+        id: "job_recovered",
+        session_id: sessionID,
+        kind: "codemode",
+        title: "Recovered script",
+        status: "running",
+        recovery,
+        time_created: 1,
+        time_updated: 2,
+      }).run()
+
+      expect(yield* jobs.backgroundJobs).toMatchObject([{ id: "job_recovered", status: "running" }])
+      yield* jobs.completeBackground(notificationID)
+      expect(yield* Deferred.await(terminal).pipe(Effect.timeoutOption("2 seconds"))).toMatchObject({ _tag: "Some", value: { info: { id: "job_recovered", status: "cancelled" } } })
+      expect(yield* jobs.backgroundJobs).toEqual([])
+      expect(yield* jobs.pendingBackground).toEqual([])
+    }),
+  )
+
   it.live("persists recoverable ownership before durable work starts", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service

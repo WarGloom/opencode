@@ -748,7 +748,10 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.withSpan("Job.runningBackground"))
 
   const acknowledge = (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => {
-    const remove = db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run()
+    const remove = db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).returning({
+      id: JobTable.id, kind: JobTable.kind, sessionID: JobTable.session_id, title: JobTable.title,
+      status: JobTable.status, started: JobTable.time_created,
+    }).get()
     if (!wakeParent) return remove.pipe(Effect.orDie)
     const parent = db.select({ id: SessionTable.id }).from(SessionTable).where(and(eq(SessionTable.id, wakeParent), isNull(SessionTable.revert)))
     return db.transaction((tx) => tx.update(SessionInboxTable).set({ wake_on_restart: true }).where(and(eq(SessionInboxTable.id, notificationID), eq(SessionInboxTable.session_id, wakeParent), eq(SessionInboxTable.type, "synthetic"), exists(parent))).run().pipe(Effect.andThen(remove))).pipe(Effect.orDie)
@@ -757,9 +760,19 @@ export const make = Effect.gen(function* () {
   const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")((notificationID, wakeParent) =>
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
-        yield* acknowledge(notificationID, wakeParent)
+        const row = yield* acknowledge(notificationID, wakeParent)
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
-        if (!entry) return jobs
+        if (!entry) {
+          // A reconnecting client can list a detached script before restart recovery acknowledges its cancellation.
+          if (row?.kind === "codemode" && row.status === "running" && !jobs.has(row.id)) {
+            yield* updated({
+              kind: "codemode", id: row.id, sessionID: row.sessionID, status: "cancelled",
+              time: { started: row.started, completed: yield* Clock.currentTimeMillis },
+              ...(row.title === null ? {} : { title: row.title }),
+            })
+          }
+          return jobs
+        }
         // Still-running work keeps its entry, but must not persist its row again when it settles.
         if (
           entry[1].info.status === "running" ||
