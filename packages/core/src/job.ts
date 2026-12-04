@@ -990,14 +990,33 @@ export const make = Effect.gen(function* () {
   const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")((notificationID) =>
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
-        yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie)
+        const row = yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).returning({
+            id: JobTable.id, kind: JobTable.kind, sessionID: JobTable.session_id, title: JobTable.title,
+            status: JobTable.status, started: JobTable.time_created,
+          }).get().pipe(Effect.orDie)
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
-        if (!entry) return jobs
+        if (!entry) {
+          // A reconnecting client can list a detached script before restart recovery acknowledges its cancellation.
+          if (row?.kind === "codemode" && row.status === "running" && !jobs.has(row.id)) {
+            yield* updated({
+              kind: "codemode",
+              id: row.id,
+              sessionID: row.sessionID,
+              status: "cancelled",
+              time: { started: row.started, completed: yield* Clock.currentTimeMillis },
+              ...(row.title === null ? {} : { title: row.title }),
+            })
+          }
+          return jobs
+        }
         yield* Deferred.succeed(entry[1].acknowledged, undefined)
-        // Cancellation releases held work after its scope closes; a running report acknowledgment releases it now.
         if (entry[1].held && entry[1].info.status === "running") yield* Deferred.succeed(entry[1].held, undefined)
         // Still-running work keeps its entry, but must not persist its row again when it settles.
-        if (entry[1].info.status === "running" || (entry[1].recovery?.kind === "subagent" && entry[1].recovery.pluginID !== undefined)) return new Map(jobs).set(entry[0], { ...entry[1], consumed: true })
+        if (
+          entry[1].info.status === "running" ||
+          (entry[1].recovery?.kind === "subagent" && entry[1].recovery.pluginID !== undefined)
+        )
+          return new Map(jobs).set(entry[0], { ...entry[1], consumed: true })
         const next = new Map(jobs)
         next.delete(entry[0])
         return next
