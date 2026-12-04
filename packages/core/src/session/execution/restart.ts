@@ -68,7 +68,12 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic"> & {
+type Notices = {
+  // `"codemode"` marks a Code Mode notice with host-assigned provenance; see `SessionSynthetic.make`.
+  synthetic: (
+    input: Parameters<Session.Interface["synthetic"]>[0],
+    origin?: "codemode",
+  ) => ReturnType<Session.Interface["synthetic"]>
   report: (
     input: Parameters<Session.Interface["report"]>[0] & { grouped?: boolean },
   ) => ReturnType<Session.Interface["report"]>
@@ -275,15 +280,18 @@ export const layer = (options?: Options) =>
         /** Why a still-running video job could not be recovered, reported instead of guessing a cause. */
         failure?: string,
       ) {
-        const delivered = yield* notices
-          .synthetic({
+        const origin = recovery.kind === "codemode" ? ("codemode" as const) : undefined
+        const delivered = yield* notices.synthetic(
+          {
             id: background.notificationID,
             sessionID: recovery.sessionID,
             ...restartMessage(background, recovery, failure),
             // Restart notices must not revive idle owners of long-lived background tools.
             // Interrupted executions resume separately after their notices are admitted.
             resume: notice?.resume ?? false,
-          })
+          },
+          origin,
+        )
           .pipe(
             Effect.as(true),
             // The owner may be deleted after the pending row was read; the notice is owed
@@ -1190,14 +1198,14 @@ export const layer = (options?: Options) =>
           // so a reattached tool finishing mid-sweep cannot start its owner before its resume was counted.
           const synthetic = SessionSynthetic.make(store, inbox, deferredPoke)
           const notices: Notices = {
-            synthetic: (input) => synthetic(input),
+            synthetic: (input, origin) => synthetic(input, origin),
             report: (input) => synthetic(input, "subagent-report"),
           }
           // A plugin drives and recovers the children it admitted, so the host gives up their claims.
           yield* Effect.forEach(owned, (sessionID) => store.release(sessionID), { discard: true })
           // Reports settled before the crash still reach an abandoned parent's inbox, without waking it.
           const quiet: Notices = {
-            synthetic: (input) => notices.synthetic({ ...input, resume: false }),
+            synthetic: (input, origin) => notices.synthetic({ ...input, resume: false }, origin),
             report: (input) => notices.report({ ...input, resume: false }),
           }
           yield* Effect.gen(function* () {
@@ -1670,5 +1678,6 @@ export const node = makeGlobalNode({
     Shell.daemonNode,
     CodeModeSnapshotFile.node,
     SubagentAdmissionStore.node,
+    SessionInbox.node,
   ],
 })

@@ -33,7 +33,8 @@ export const SyntheticPayload = Schema.Struct({
   text: Schema.String,
   description: Schema.String.pipe(optional),
   metadata: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
-  origin: Schema.Literal("subagent-report").pipe(optional),
+  // Host-assigned provenance. User metadata must not stand in for this field.
+  origin: Schema.Literals(["subagent-report", "codemode"]).pipe(optional),
 }).annotate({ identifier: "Session.Inbox.SyntheticPayload" })
 
 export interface CompactionPayload extends Schema.Schema.Type<typeof CompactionPayload> {}
