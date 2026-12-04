@@ -1,7 +1,7 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Exit, Layer, Scope } from "effect"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { AI, LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Bus } from "@opencode/core/bus"
@@ -19,6 +19,8 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SubagentAdmissionRun } from "@opencode/core/session/subagent-admission-run"
 import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { TestAI } from "@opencode/ai/testing"
 import { Global } from "@opencode/util/global"
 import { admissionFixture, admissionTests } from "./fixture/subagent-admission"
 import { tempGlobalLayer } from "./fixture/global"
@@ -39,10 +41,11 @@ describe("subagent steer restart", () => {
         SubagentAdmissionStore.node.replace(Layer.succeed(SubagentAdmissionStore.Service, admissions)),
         Global.node.replace(tempGlobalLayer), offlineModels,
         Watcher.node.replace(Watcher.configured({ enabled: false })),
+        LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(llm)))),
         SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-            LanguageModel.make({ id: "review", provider: "test", route: OpenAIChat.route }),
+            LanguageModel.make({ id: "review", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
             { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
           )),
         })),

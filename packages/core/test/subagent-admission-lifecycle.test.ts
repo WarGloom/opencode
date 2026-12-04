@@ -1,7 +1,7 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Scope, Exit } from "effect"
 import { AI, AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -139,7 +139,7 @@ describe("subagent admission lifecycle", () => {
           SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
             resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-              LanguageModel.make({ id: "review", provider: "test", route: OpenAIChat.route }),
+              LanguageModel.make({ id: "review", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
               { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
             )),
           })),
