@@ -191,7 +191,7 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<void, SessionRunner.RunError> {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
-      const result = yield* Effect.gen(function* () {
+const result = yield* Effect.gen(function* () {
         const subagentJoin = Option.match(yield* Effect.serviceOption(Flag.Service), {
           onNone: () => false,
           onSome: (flags) => flags.current().subagent_join.enabled,
@@ -202,7 +202,11 @@ export const layer = Layer.effect(
             sessionID,
             at,
             promotable,
-            interruption: () => interruption(sessionID),
+            interruption: () => {
+              const reason = interruption(sessionID)
+              if (reason === undefined || reason === "shutdown") return reason
+              return "user"
+            },
             stopReason: (reason) => stop(sessionID, reason),
           }),
         )
