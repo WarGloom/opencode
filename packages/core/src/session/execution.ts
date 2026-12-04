@@ -243,7 +243,11 @@ export const layer = Layer.effect(
             sessionID,
             at,
             promotable: "input",
-            interruption: () => interruption(sessionID),
+            interruption: () => {
+              const reason = interruption(sessionID)
+              if (reason === undefined || reason === "shutdown") return reason
+              return "user"
+            },
             stopReason: (reason) => stop(sessionID, reason),
           }),
         )

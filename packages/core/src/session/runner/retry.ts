@@ -14,7 +14,7 @@ import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 
-export { isRetryable }
+export const isRetryable = (error: AIError) => error.isRetryable
 
 type ConnectionEvent = PluginHooks.Domains["session"]["experimental.retry.connection"]
 
