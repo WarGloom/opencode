@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
-import { TestLLM } from "@opencode/ai/testing"
+import { AI, LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { Bus } from "@opencode/core/bus"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
@@ -21,6 +21,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTitle } from "@opencode/core/session/title"
 import { Snapshot } from "@opencode/core/snapshot"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Context, Deferred, Effect, Fiber, Layer, Scope, Stream } from "effect"
 import { testEffect } from "./lib/effect"
 import { offlineModels } from "./fixture/models"
@@ -28,7 +29,7 @@ import { tempLocationLayer } from "./fixture/location"
 
 class AdmissionInterleave extends Context.Service<AdmissionInterleave, { effect: Effect.Effect<void> }>()("test/AdmissionInterleave") {}
 const model = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "idle-model", provider: "test", route: OpenAIChat.route }),
+  LanguageModel.make({ id: "idle-model", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
   { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
 )
 const it = testEffect(Layer.unwrap(Effect.gen(function* () {
@@ -49,6 +50,7 @@ const it = testEffect(Layer.unwrap(Effect.gen(function* () {
     Snapshot.node.replace(Snapshot.noopLayer),
     PluginSupervisor.node.replace(Layer.empty),
     Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void, list: () => Effect.succeed([]) })),
+    LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(yield* TestLLM.Test)))),
     Bus.node.replace(Bus.node.mapLayer((base) => Layer.effect(Bus.Service, Effect.gen(function* () {
       const bus = yield* Bus.Service
       return Bus.Service.of({ ...bus, publishAll: (events) => Effect.gen(function* () {
