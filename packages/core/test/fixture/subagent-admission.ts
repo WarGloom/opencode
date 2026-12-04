@@ -1,6 +1,6 @@
 import { Effect, Layer } from "effect"
 import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import type { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -53,7 +53,7 @@ export const admissionTests = testEffect(
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
       resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "review", provider: "test", route: OpenAIChat.route }),
+        LanguageModel.make({ id: "review", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
         { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
       )),
     })),
