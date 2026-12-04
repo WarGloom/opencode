@@ -1011,7 +1011,10 @@ export const make = Effect.gen(function* () {
   })
 
   const acknowledge = (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => {
-    const remove = db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run()
+    const remove = db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).returning({
+      id: JobTable.id, kind: JobTable.kind, sessionID: JobTable.session_id, title: JobTable.title,
+      status: JobTable.status, started: JobTable.time_created,
+    }).get()
     if (!wakeParent) return remove.pipe(Effect.orDie)
     const parent = db
       .select({ id: SessionTable.id })
@@ -1036,26 +1039,38 @@ export const make = Effect.gen(function* () {
       .pipe(Effect.orDie)
   }
 
-  const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")(
-    (notificationID, wakeParent) =>
-      SynchronizedRef.updateEffect(state.jobs, (jobs) =>
-        Effect.gen(function* () {
-          yield* acknowledge(notificationID, wakeParent)
-          const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
-          if (!entry) return jobs
-          yield* Deferred.succeed(entry[1].acknowledged, undefined)
-          if (entry[1].held && entry[1].info.status === "running") yield* Deferred.succeed(entry[1].held, undefined)
-          // Still-running work keeps its entry, but must not persist its row again when it settles.
-          if (
-            entry[1].info.status === "running" ||
-            (entry[1].recovery?.kind === "subagent" && entry[1].recovery.pluginID !== undefined)
-          )
-            return new Map(jobs).set(entry[0], { ...entry[1], consumed: true })
-          const next = new Map(jobs)
-          next.delete(entry[0])
-          return next
-        }),
-      ),
+const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")((notificationID, wakeParent) =>
+    SynchronizedRef.updateEffect(state.jobs, (jobs) =>
+      Effect.gen(function* () {
+        const row = yield* acknowledge(notificationID, wakeParent)
+        const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
+        if (!entry) {
+          // A reconnecting client can list a detached script before restart recovery acknowledges its cancellation.
+          if (row?.kind === "codemode" && row.status === "running" && !jobs.has(row.id)) {
+            yield* updated({
+              kind: "codemode",
+              id: row.id,
+              sessionID: row.sessionID,
+              status: "cancelled",
+              time: { started: row.started, completed: yield* Clock.currentTimeMillis },
+              ...(row.title === null ? {} : { title: row.title }),
+            })
+          }
+          return jobs
+        }
+        yield* Deferred.succeed(entry[1].acknowledged, undefined)
+        if (entry[1].held && entry[1].info.status === "running") yield* Deferred.succeed(entry[1].held, undefined)
+        // Still-running work keeps its entry, but must not persist its row again when it settles.
+        if (
+          entry[1].info.status === "running" ||
+          (entry[1].recovery?.kind === "subagent" && entry[1].recovery.pluginID !== undefined)
+        )
+          return new Map(jobs).set(entry[0], { ...entry[1], consumed: true })
+        const next = new Map(jobs)
+        next.delete(entry[0])
+        return next
+      }),
+    ),
   )
 
   const collect: Interface["collect"] = Effect.fn("Job.collect")(function* (ids, until) {
