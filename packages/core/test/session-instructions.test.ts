@@ -3,7 +3,7 @@ import fs from "fs/promises"
 import path from "path"
 import { DateTime, Effect, Layer } from "effect"
 import { LanguageModel, SystemPart } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -171,7 +171,7 @@ const prepared = (sessionID: Session.ID, permissions: Permission.Ruleset = []) =
     const sources = yield* instructions.source({ sessionID, policy: Permission.Policy.fromRules(permissions) })
     yield* InstructionState.prepare(db, bus, sources, sessionID)
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({ id: "retention-fake", provider: "fake", route: OpenAIChat.route }),
+      LanguageModel.make({ id: "retention-fake", provider: "fake", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
         cost: [],
