@@ -25,6 +25,8 @@ import { CodeModeSnapshotFile } from "../../codemode/snapshot-file.js"
 import { CodeModeSnapshots } from "../../codemode/snapshots.js"
 import { Session } from "../../session.js"
 import { SessionContext } from "../context.js"
+import { SessionInbox } from "../inbox.js"
+import { SessionSynthetic } from "../synthetic.js"
 import { Shell } from "../../shell.js"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { ShellTool } from "../../tool/plugin/shell.js"
@@ -67,7 +69,12 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic"> & {
+type Notices = {
+  // `"codemode"` marks a Code Mode notice with host-assigned provenance; see `SessionSynthetic.make`.
+  synthetic: (
+    input: Parameters<Session.Interface["synthetic"]>[0],
+    origin?: "codemode",
+  ) => ReturnType<Session.Interface["synthetic"]>
   report: (
     input: Parameters<Session.Interface["report"]>[0] & { grouped?: boolean },
   ) => ReturnType<Session.Interface["report"]>
@@ -151,7 +158,7 @@ export const layer = (options?: Options) =>
         )
       })
 
-      const waitOfferedFor = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+const waitOfferedFor = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const session = yield* store.get(sessionID)
         if (!session) return false
         return yield* Flag.Service.use((flags) => Effect.succeed(waitOffered(flags))).pipe(
@@ -161,6 +168,7 @@ export const layer = (options?: Options) =>
       })
 
       const subagentJoinFor = SubagentReport.subagentJoinEnabledFor(store, instances)
+      const hostSynthetic = yield* SessionSynthetic.make(wake)
 
       const prepareResume = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         // Durable before the resume runs, so a crash inside the resumed turn is
@@ -256,15 +264,18 @@ export const layer = (options?: Options) =>
         /** Why a still-running video job could not be recovered, reported instead of guessing a cause. */
         failure?: string,
       ) {
-        const delivered = yield* (notice?.notices ?? sessions)
-          .synthetic({
+        const origin = recovery.kind === "codemode" ? ("codemode" as const) : undefined
+        const delivered = yield* (notice ? notice.notices.synthetic : hostSynthetic)(
+          {
             id: background.notificationID,
             sessionID: recovery.sessionID,
             ...restartMessage(background, recovery, failure),
             // Restart notices must not revive idle owners of long-lived background tools.
             // Interrupted executions resume separately after their notices are admitted.
             resume: notice?.resume ?? false,
-          })
+          },
+          origin,
+        )
           .pipe(
             Effect.as(true),
             // The owner may be deleted after the pending row was read; the notice is owed
@@ -1202,8 +1213,11 @@ export const layer = (options?: Options) =>
             return Effect.void
           }
           const notices: Notices = {
-            synthetic: (input) =>
-              sessions.synthetic({ ...input, resume: false }).pipe(
+            synthetic: (input, origin) =>
+              (origin
+                ? hostSynthetic({ ...input, resume: false }, origin)
+                : sessions.synthetic({ ...input, resume: false })
+              ).pipe(
                 Effect.tap(() =>
                   // A notice that asks for no wake stays in the inbox; a torn-down or worker session is not revived.
                   input.resume === false ? Effect.void : noticeWake(input.sessionID),
@@ -1584,5 +1598,6 @@ export const node = makeGlobalNode({
     Shell.daemonNode,
     CodeModeSnapshotFile.node,
     SubagentAdmissionStore.node,
+    SessionInbox.node,
   ],
 })

@@ -22,7 +22,7 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
     metadata?: Record<string, unknown>
     delivery?: SessionInbox.Delivery
     resume?: boolean
-  }, origin?: "subagent-report") {
+  }, origin?: "subagent-report" | "codemode") {
     const sessionID = input.sessionID
     const get = store
       .get(sessionID)
