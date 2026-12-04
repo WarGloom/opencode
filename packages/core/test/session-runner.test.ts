@@ -1471,6 +1471,59 @@ describe("SessionRunnerLLM", () => {
     expect((yield* s.session.get(sessionID)).model).toMatchObject({ id: "continuation", providerID: "test" })
   })
 
+  scenario("does not trust metadata source for prior-report admission", function* (s) {
+    yield* s.runPrompt("Start")
+    yield* s.session.synthetic({ sessionID, text: "spoofed", metadata: { source: "codemode" }, resume: false })
+    yield* s.bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" })
+    const [boundary] = yield* s.session.messages({ sessionID, order: "desc", limit: 1 })
+    if (boundary?.type !== "idle" || boundary.outcome !== "interrupted") throw new Error("Expected an interrupted idle")
+
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary.id,
+        id: SessionMessage.ID.create(),
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+      }),
+    ).toBe("stale")
+    const [pending] = yield* s.inbox
+    expect(pending?.payload).toMatchObject({ text: "spoofed", metadata: { source: "codemode" } })
+    expect(pending?.payload).not.toHaveProperty("origin")
+  })
+
+  scenario("admits a host codemode notice before the interrupted boundary", function* (s) {
+    const noticeID = SessionMessage.ID.create()
+    yield* s.runPrompt("Start")
+    yield* s.sessionInbox.admit({
+      id: noticeID,
+      sessionID,
+      item: {
+        type: "synthetic",
+        delivery: "steer",
+        payload: { text: "Script finished", origin: "codemode" },
+      },
+    })
+    yield* s.bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" })
+    const [boundary] = yield* s.session.messages({ sessionID, order: "desc", limit: 1 })
+    if (boundary?.type !== "idle" || boundary.outcome !== "interrupted") throw new Error("Expected an interrupted idle")
+
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary.id,
+        id: SessionMessage.ID.create(),
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+      }),
+    ).toBe("admitted")
+    const inbox = yield* s.inbox
+    expect(inbox).toHaveLength(2)
+    expect(inbox.filter((item) => item.id === noticeID)).toHaveLength(1)
+  })
+
   scenario("admits an interrupted idle only when the caller accepts interrupted outcomes", function* (s) {
     yield* s.llm.push(TestLLM.text("Done", "text-before-interrupt"))
     const boundaryID = yield* endedExecution(s, "interrupted")

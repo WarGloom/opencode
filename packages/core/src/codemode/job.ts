@@ -107,6 +107,12 @@ const finish = (
     }),
   )
 
+/** Admits a script notice; `"codemode"` marks it as host-assigned Code Mode provenance. */
+type Synthetic = (
+  input: Parameters<Session.Interface["synthetic"]>[0],
+  origin?: "codemode",
+) => ReturnType<Session.Interface["synthetic"]>
+
 /** The deliveries a session's settled jobs are writing, so a wait sees a notice without polling the job table. */
 const deliveries = new Map<SessionSchema.ID, Set<Deferred.Deferred<void>>>()
 
@@ -129,7 +135,7 @@ export const waitBackground = (sessionID: SessionSchema.ID): Effect.Effect<boole
 const deliver = (input: {
   readonly id: string
   readonly jobs: Job.Interface
-  readonly synthetic: Session.Interface["synthetic"]
+  readonly synthetic: Synthetic
   readonly output: ToolOutput.Interface
   readonly sessionID: SessionSchema.ID
   readonly notificationID: SessionMessage.ID
@@ -179,12 +185,15 @@ const deliver = (input: {
         : info,
     )
     yield* input
-      .synthetic({
-        id: input.notificationID,
-        sessionID: input.sessionID,
-        ...message,
-        ...(input.worker ? { resume: false } : {}),
-      })
+      .synthetic(
+        {
+          id: input.notificationID,
+          sessionID: input.sessionID,
+          ...message,
+          ...(input.worker ? { resume: false } : {}),
+        },
+        "codemode",
+      )
       .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
     yield* input.jobs.completeBackground(input.notificationID)
   }).pipe(
@@ -209,7 +218,7 @@ const deliver = (input: {
  */
 export const resume = Effect.fnUntraced(function* (input: {
   readonly jobs: Job.Interface
-  readonly notices: Pick<Session.Interface, "synthetic">
+  readonly notices: { readonly synthetic: Synthetic }
   readonly output: ToolOutput.Interface
   readonly scope: Scope.Scope
   readonly background: Job.Background
@@ -247,7 +256,7 @@ export const resume = Effect.fnUntraced(function* (input: {
 
 export const make = Effect.fnUntraced(function* (
   jobs: Job.Interface,
-  synthetic: Session.Interface["synthetic"],
+  synthetic: Synthetic,
   scope: Scope.Scope,
 ) {
   // A custom session runner can drain without installing the Location's tool services.

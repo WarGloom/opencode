@@ -60,7 +60,7 @@ const script = (ms: number) => () =>
 
 const harness = Effect.gen(function* () {
   const jobs = yield* Job.Service
-  const notices: Array<{ text: string; metadata?: Record<string, unknown> }> = []
+  const notices: Array<{ text: string; metadata?: Record<string, unknown>; origin?: string }> = []
   const notified = yield* Deferred.make<void>()
   const blocking = yield* Deferred.make<void>()
   const run = yield* CodeModeJob.make(
@@ -75,8 +75,8 @@ const harness = Effect.gen(function* () {
           return yield* Fiber.join(waiting)
         }),
     },
-    (input) =>
-      Effect.sync(() => notices.push(input)).pipe(
+    (input, origin) =>
+      Effect.sync(() => notices.push({ ...input, origin })).pipe(
         Effect.andThen(Deferred.succeed(notified, undefined)),
         Effect.as({
           type: "synthetic" as const,
@@ -133,6 +133,7 @@ describe("execute timeout and background", () => {
       yield* TestClock.adjust("600 millis")
       yield* Deferred.await(h.notified)
       expect(h.notices[0]?.metadata).toMatchObject({ jobID: result.metadata?.jobID, state: "completed" })
+      expect(h.notices[0]?.origin).toBe("codemode")
       expect(h.notices[0]?.text).toContain("done")
     }),
   )

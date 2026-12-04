@@ -409,7 +409,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
                         row.type !== "synthetic" ||
                         row.delivery !== "steer" ||
                         row.enqueued_seq >= boundary ||
-                        decodeSynthetic(row.payload).origin !== "subagent-report",
+                        !["subagent-report", "codemode"].includes(decodeSynthetic(row.payload).origin ?? ""),
                     )
                   )
                     return undefined

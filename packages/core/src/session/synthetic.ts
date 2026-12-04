@@ -12,15 +12,18 @@ export const make = (
   inbox: SessionInbox.Interface,
   wake: (id: SessionSchema.ID) => Effect.Effect<void>,
 ) =>
-  Effect.fn("Session.synthetic")(function* (input: {
-    sessionID: SessionSchema.ID
-    id?: SessionMessage.ID
-    text: string
-    description?: string
-    metadata?: Record<string, unknown>
-    delivery?: SessionInbox.Delivery
-    resume?: boolean
-  }, origin?: "subagent-report") {
+  Effect.fn("Session.synthetic")(function* (
+    input: {
+      sessionID: SessionSchema.ID
+      id?: SessionMessage.ID
+      text: string
+      description?: string
+      metadata?: Record<string, unknown>
+      delivery?: SessionInbox.Delivery
+      resume?: boolean
+    },
+    origin?: "subagent-report" | "codemode",
+  ) {
     const sessionID = input.sessionID
     const get = store
       .get(sessionID)
