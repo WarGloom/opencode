@@ -77,6 +77,14 @@ const layer = Layer.effect(
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
+    // Completes an assistant whose step never published a terminal, so its row cannot stay open.
+    const settleAssistant = (sessionID: SessionSchema.ID, assistantMessageID: SessionMessage.ID) =>
+      bus.publish(SessionEvent.Step.Failed, {
+        sessionID,
+        assistantMessageID,
+        error: { type: "aborted", message: "Step interrupted" },
+      })
+
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
@@ -455,11 +463,19 @@ const layer = Layer.effect(
             // The step asks the model again, so a drain counts it as streaming through the backoff.
             yield* drains.phase(sessionID, "streaming")
             retryAttempt = outcome.decision.attempt
-            yield* retry.wait({
-              decision: outcome.decision,
-              error: outcome.error,
-              assistantMessageID,
-            })
+            yield* retry
+              .wait({
+                decision: outcome.decision,
+                error: outcome.error,
+                assistantMessageID,
+              })
+              .pipe(
+                Effect.onInterrupt(() =>
+                  outcome.freshAssistant || interruption?.() === "shutdown"
+                    ? Effect.void
+                    : settleAssistant(sessionID, assistantMessageID),
+                ),
+              )
             if (outcome.freshAssistant) assistantMessageID = SessionMessage.ID.create()
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
@@ -493,19 +509,17 @@ const layer = Layer.effect(
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
             assistantMessageID = SessionMessage.ID.create()
           }),
-          Compacted: () =>
-            Effect.sync(() => {
-              recoverOverflow = false
-              assistantMessageID = SessionMessage.ID.create()
-              if (compactionVetoed) return "compaction-vetoed" as const
-            }),
+          Compacted: Effect.fnUntraced(function* () {
+            recoverOverflow = false
+            assistantMessageID = SessionMessage.ID.create()
+            if (compactionVetoed) return "compaction-vetoed" as const
+          }),
           RequireSignature: Effect.fnUntraced(function* () {
             recoverSignature = false
           }),
-          RecoverFull: () =>
-            Effect.sync(() => {
-              recoverContinuation = false
-            }),
+          RecoverFull: Effect.fnUntraced(function* () {
+            recoverContinuation = false
+          }),
         })
         if (completed !== undefined) return completed
       }
@@ -600,6 +614,7 @@ const layer = Layer.effect(
             executed: tool.executed === true,
           })
         }
+        yield* settleAssistant(sessionID, message.id)
       }
     })
 
