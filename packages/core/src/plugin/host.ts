@@ -94,9 +94,18 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   const pushList = yield* PushList.Service
   const pushSender = yield* PushSender.Service
   const sessions = yield* Session.Service
-  const recoveryOwner = { pluginID, lifetime: crypto.randomUUID() }
-  let recoveryActive = true
-  yield* Effect.addFinalizer(() => Effect.sync(() => { recoveryActive = false }).pipe(Effect.andThen(sessions.closeRecovery(recoveryOwner))))
+  // Each plugin load owns one recovery lifetime; all of them close with this Location's plugin host.
+  const recoveries = new Set<{ readonly owner: { readonly pluginID: string; readonly lifetime: string }; active: boolean }>()
+  yield* Effect.addFinalizer(() =>
+    Effect.forEach(
+      recoveries,
+      (recovery) =>
+        Effect.sync(() => {
+          recovery.active = false
+        }).pipe(Effect.andThen(sessions.closeRecovery(recovery.owner))),
+      { discard: true },
+    ),
+  )
   const environments = yield* SessionEnvironment.Service
   const subagentAdmission = yield* SubagentAdmission.Service
   const subagentRuns = yield* SubagentAdmissionRun.Service
@@ -170,7 +179,9 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   )
 
   // Keep the instance graph's inferred types independent of Session handles.
-  const baseContext: Omit<Plugin.Context, "event" | "storage"> = {
+  const baseContext: Omit<Plugin.Context, "event" | "storage" | "experimental"> & {
+    readonly experimental: Omit<Plugin.Context["experimental"], "session" | "subagent">
+  } = {
     app,
     location: locationInfo(),
     options: {},
@@ -341,57 +352,6 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         configuredInputs: () => Effect.gen(function* () {
           return ConfigProviderPlugin.configuredInputs(yield* config.entries(), yield* models.all())
         }),
-      },
-      session: {
-        handoff: (input) => sessions.handoff({ ...input, pluginID, location: locationInfo() }),
-        continueAfterIdle: (input) => sessions.continueAfterIdle(input),
-        environment: (input) => Effect.gen(function* () {
-          yield* sessions.get(input.sessionID)
-          const variables = yield* environments.get(input.sessionID)
-          return variables === undefined ? undefined : { ...variables }
-        }),
-        continueAfterFailure: (input) => Effect.gen(function* () {
-          if (!recoveryActive) return "stale" as const
-          return yield* sessions.continueAfterFailure({
-            sessionID: input.sessionID,
-            boundaryID: input.boundaryID,
-            id: input.id,
-            text: input.text,
-            description: input.description,
-            model: input.model,
-            recovery: recoveryOwner,
-          })
-        }),
-        recover: (input, callback) => Effect.suspend(() => recoveryActive ? sessions.recover({ sessionID: input.sessionID, owner: recoveryOwner },
-          (boundaryID) => callback({ boundaryID })) : Effect.succeed(false)),
-        interrupt: (input) => Effect.gen(function* () {
-          // Only the first idle after this watermark belongs to the captured interruption.
-          const [watermark] = yield* sessions.messages({ sessionID: input.sessionID, order: "desc", limit: 1 })
-          const interrupted = yield* sessions.interrupt(input.sessionID)
-          if (!interrupted) return { interrupted }
-          // Interruption acknowledges before settlement; the interrupted idle exists once the Session is idle.
-          yield* sessions.wait(input.sessionID)
-          const [settled] = yield* sessions.messages({
-            sessionID: input.sessionID,
-            order: "asc",
-            type: "idle",
-            limit: 1,
-            ...(watermark === undefined ? {} : { cursor: { id: watermark.id, direction: "next" as const } }),
-          })
-          if (settled?.type !== "idle" || settled.outcome !== "interrupted") return { interrupted }
-          return { interrupted, boundaryID: settled.id }
-        }),
-      },
-      subagent: {
-        prepare: (input) => subagentAdmission.prepare(pluginID, input),
-        acceptSkills: (input) => subagentRuns.acceptSkills(pluginID, input),
-        start: (input) => subagentRuns.start(pluginID, input),
-        steer: (input) => subagentRuns.steer(pluginID, input),
-        get: (input) => subagentRuns.get(pluginID, input),
-        wait: (input) => subagentRuns.wait(pluginID, input),
-        cancel: (input) => subagentRuns.cancel(pluginID, input),
-        reconcile: (input) => subagentRuns.reconcile(pluginID, input),
-        ready: (input) => subagentRuns.ready(pluginID, input),
       },
       terminal: {
         read: (input) => persistentPty.read(input.sessionID, input.lines),
@@ -827,8 +787,67 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
       },
     },
   }
+  // Recovery and delegation act for one plugin load, so they are bound per plugin instead of in the shared base.
+  const pluginExperimental = (pluginID: string): Pick<Plugin.Context["experimental"], "session" | "subagent"> => {
+    const recovery = { owner: { pluginID, lifetime: crypto.randomUUID() }, active: true }
+    recoveries.add(recovery)
+    return {
+      session: {
+        handoff: (input) => sessions.handoff({ ...input, pluginID, location: locationInfo() }),
+        continueAfterIdle: (input) => sessions.continueAfterIdle(input),
+        environment: (input) => Effect.gen(function* () {
+          yield* sessions.get(input.sessionID)
+          const variables = yield* environments.get(input.sessionID)
+          return variables === undefined ? undefined : { ...variables }
+        }),
+        continueAfterFailure: (input) => Effect.gen(function* () {
+          if (!recovery.active) return "stale" as const
+          return yield* sessions.continueAfterFailure({
+            sessionID: input.sessionID,
+            boundaryID: input.boundaryID,
+            id: input.id,
+            text: input.text,
+            description: input.description,
+            model: input.model,
+            recovery: recovery.owner,
+          })
+        }),
+        recover: (input, callback) => Effect.suspend(() => recovery.active ? sessions.recover({ sessionID: input.sessionID, owner: recovery.owner },
+          (boundaryID) => callback({ boundaryID })) : Effect.succeed(false)),
+        interrupt: (input) => Effect.gen(function* () {
+          // Only the first idle after this watermark belongs to the captured interruption.
+          const [watermark] = yield* sessions.messages({ sessionID: input.sessionID, order: "desc", limit: 1 })
+          const interrupted = yield* sessions.interrupt(input.sessionID)
+          if (!interrupted) return { interrupted }
+          // Interruption acknowledges before settlement; the interrupted idle exists once the Session is idle.
+          yield* sessions.wait(input.sessionID)
+          const [settled] = yield* sessions.messages({
+            sessionID: input.sessionID,
+            order: "asc",
+            type: "idle",
+            limit: 1,
+            ...(watermark === undefined ? {} : { cursor: { id: watermark.id, direction: "next" as const } }),
+          })
+          if (settled?.type !== "idle" || settled.outcome !== "interrupted") return { interrupted }
+          return { interrupted, boundaryID: settled.id }
+        }),
+      },
+      subagent: {
+        prepare: (input) => subagentAdmission.prepare(pluginID, input),
+        acceptSkills: (input) => subagentRuns.acceptSkills(pluginID, input),
+        start: (input) => subagentRuns.start(pluginID, input),
+        steer: (input) => subagentRuns.steer(pluginID, input),
+        get: (input) => subagentRuns.get(pluginID, input),
+        wait: (input) => subagentRuns.wait(pluginID, input),
+        cancel: (input) => subagentRuns.cancel(pluginID, input),
+        reconcile: (input) => subagentRuns.reconcile(pluginID, input),
+        ready: (input) => subagentRuns.ready(pluginID, input),
+      },
+    }
+  }
   return (pluginID: string): Plugin.Context => ({
     ...baseContext,
+    experimental: { ...baseContext.experimental, ...pluginExperimental(pluginID) },
     event: {
       // The bus only delivers the requested types, which TypeScript cannot follow through the generic signature.
       subscribe: ((input?: { readonly types?: ReadonlyArray<string> }) => {
