@@ -303,7 +303,7 @@ it.effect("forwards common prompt cache keys through AI SDK provider namespaces"
       ] as const) {
         // when
         const prepared = yield* compileRequest(
-          ai.request({ model: resolved, prompt: "Hello", affinity, cache, providerOptions: { store: false } }),
+          ai.request({ model: resolved, prompt: "Hello", affinity, cache, native: { store: false } }),
         )
         // then
         expect(prepared.body.providerOptions).toEqual({
@@ -328,7 +328,7 @@ it.effect("prefers explicit provider cache keys over common affinity", () =>
         model: resolved,
         prompt: "Hello",
         affinity: "common",
-        providerOptions: { promptCacheKey: "explicit" },
+        native: { promptCacheKey: "explicit" },
       }),
     )
     // then
@@ -350,7 +350,7 @@ for (const [packageName, key] of [
       const resolved = yield* aisdk.model(model(packageName))
       // when
       const prepared = yield* compileRequest(
-        ai.request({ model: resolved, prompt: "Hello", affinity: "common", providerOptions: { store: false } }),
+        ai.request({ model: resolved, prompt: "Hello", affinity: "common", native: { store: false } }),
       )
       // then
       expect(prepared.body.providerOptions).toEqual({ [key]: { store: false } })
@@ -372,7 +372,7 @@ it.effect("does not forward common cache keys when compatibility disables them",
     })
     // when
     const prepared = yield* compileRequest(
-      ai.request({ model: resolved, prompt: "Hello", affinity: "common", providerOptions: { store: false } }),
+      ai.request({ model: resolved, prompt: "Hello", affinity: "common", native: { store: false } }),
     )
     // then
     expect(prepared.body.providerOptions).toEqual({ openai: { store: false } })
