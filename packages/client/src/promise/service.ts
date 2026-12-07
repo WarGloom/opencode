@@ -103,7 +103,8 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 /** Stop the registered local service. */
 export async function stop(options: StopOptions = {}) {
   const info = await read(options.file)
-  if (info !== undefined && options.drain !== undefined) await ServiceDrain.run(info, options.drain)
+  if (info !== undefined && options.drain !== undefined)
+    await ServiceDrain.run(info, options.drain, { handoff: options.pty === "handoff", report: options.report })
   // Terminal handoff is best-effort; it must never keep the old service running.
   await (
     options.pty === "handoff" && info !== undefined
