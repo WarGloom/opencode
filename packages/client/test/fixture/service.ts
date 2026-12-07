@@ -62,7 +62,10 @@ const server = Bun.serve({
       await writeFile(registration + ".handoff-request", "")
       return Response.json({ handoff: null })
     }
-    if (pathname === "/api/experimental/persistent-pty/handoff" && (mode === "handoff" || mode === "slow-handoff")) {
+    if (
+      pathname === "/api/experimental/persistent-pty/handoff" &&
+      (mode === "handoff" || mode === "slow-handoff" || mode === "drain-tools")
+    ) {
       if (request.method !== "POST" || request.headers.get("authorization") !== "Basic " + btoa("opencode:private"))
         return new Response(null, { status: 401 })
       // A handoff suspends running Code Mode scripts before answering, past the old 2-second request timeout.
@@ -80,6 +83,16 @@ const server = Bun.serve({
       if (mode === "drain-expired")
         return Response.json({ id: "drain-1", state: "expired", inFlight: [{ sessionID: "ses_busy", phase: "streaming" }] })
       return Response.json({ id: "drain-1", state: body.id === undefined ? "draining" : "drained", inFlight: [] })
+    }
+    // A step that keeps running tool calls: it never leaves the drain, which expires on the second request.
+    if (pathname === "/api/drain" && mode === "drain-tools") {
+      const body = (await request.json()) as { readonly timeout: number; readonly id?: string }
+      await appendFile(registration + ".drain", JSON.stringify(body) + "\n")
+      return Response.json({
+        id: "drain-1",
+        state: body.id === undefined ? "draining" : "expired",
+        inFlight: [{ sessionID: "ses_tools", phase: "tools" }],
+      })
     }
     if (pathname !== "/api/info") return new Response(null, { status: 404 })
     if (mode === "protocol" && (await Bun.file(registration + ".missing-health").exists()))

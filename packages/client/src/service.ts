@@ -1,3 +1,5 @@
+import type { Options as ServiceDrainOptions } from "./service-drain.js"
+
 /** Connection details for a local OpenCode service. */
 export type Endpoint = {
   /** Base URL of the service. */
@@ -43,8 +45,11 @@ export type StopOptions = {
   /**
    * Seconds the service gets to finish its model steps in flight, starting no new one, before it is stopped.
    * When they do not finish in time, or the service cannot drain, the stop fails and the service keeps running.
+   * With `pty: "handoff"` the drain waits only for model responses in flight; tool calls go to the next server.
    */
   readonly drain?: number
+  /** Called with every drain answer, so a caller can show what the stop waits for. */
+  readonly report?: ServiceDrainOptions["report"]
 }
 
 /** Contents of the local service registration file. */

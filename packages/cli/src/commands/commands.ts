@@ -5,15 +5,27 @@ import { Spec } from "../framework/spec"
 import { parseServerURL } from "../services/service-urls"
 import { Updater } from "../services/updater"
 
-// Opt-in: without it a stop ends model responses in flight, which the next server resumes from their last step.
-const drainFlag = () =>
-  Flag.Int("drain").pipe(
+const StopParams = {
+  // Opt-in: without it a stop ends model responses in flight, which the next server resumes from their last step.
+  drain: Flag.Int("drain").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isGreaterThan(0))),
     Flag.withDescription(
       "First wait up to N seconds for model steps in flight to finish, starting no new one; if they do not, keep the server running and fail",
     ),
     Flag.optional,
-  )
+  ),
+  // Opt-in: without it a stop drops the process daemon, which stops the shell commands it runs.
+  handoff: Flag.Boolean("handoff").pipe(
+    Flag.withDescription(
+      "Hand terminals, shell commands and running Code Mode scripts to the next server; with --drain, wait only for model responses in flight",
+    ),
+    Flag.withDefault(false),
+  ),
+  drainReport: Flag.Boolean("drain-report").pipe(
+    Flag.withDescription("With --drain, print the model steps the drain waits for at each check"),
+    Flag.withDefault(false),
+  ),
+}
 
 export const PrintLogs = GlobalFlag.Setting("print-logs")({
   flag: Flag.Boolean("print-logs").pipe(
@@ -532,9 +544,9 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       description: "Manage the background server",
       commands: [
         Spec.make("start", { description: "Start the background server" }),
-        Spec.make("restart", { description: "Restart the background server", params: { drain: drainFlag() } }),
+        Spec.make("restart", { description: "Restart the background server", params: StopParams }),
         Spec.make("status", { description: "Show background server status" }),
-        Spec.make("stop", { description: "Stop the background server", params: { drain: drainFlag() } }),
+        Spec.make("stop", { description: "Stop the background server", params: StopParams }),
         Spec.make("get", {
           description: "Get service configuration",
           params: {

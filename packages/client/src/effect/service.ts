@@ -8,7 +8,7 @@ import { ServiceDrain } from "../service-drain.js"
 import { decide, fallback, headers, probeResult, same } from "../service-probe.js"
 
 export * from "../service.js"
-export { headers }
+export { headers, ServiceDrain }
 /** Contents of the local service registration file. */
 export type Info = typeof Info.Type
 
@@ -131,8 +131,9 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
 export const stop = Effect.fn("service.stop")(function* (options: StopOptions = {}) {
   const info = yield* read(options.file)
   const drain = options.drain
-  if (info !== undefined && drain !== undefined) yield* Effect.tryPromise({
-      try: () => ServiceDrain.run(info, drain),
+  if (info !== undefined && drain !== undefined)
+    yield* Effect.tryPromise({
+      try: () => ServiceDrain.run(info, drain, { handoff: options.pty === "handoff", report: options.report }),
       catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
     })
   // Terminal handoff is best-effort; it must never keep the old service running.
