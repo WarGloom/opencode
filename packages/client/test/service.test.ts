@@ -245,6 +245,34 @@ test("a draining stop leaves the service running when its steps outlast the limi
   }
 })
 
+test("a draining handoff stop ends the drain once only tool calls are in flight", async () => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const process = fixture.spawn("drain-tools")
+  await fixture.waitForFile()
+
+  const reports: string[] = []
+  await run(stop({ file: registration, drain: 600, pty: "handoff", report: (status) => reports.push(status.state) }))
+  await process.exited
+  expect(await Bun.file(registration + ".drain").text()).toBe(JSON.stringify({ timeout: 600 }) + "\n")
+  expect(reports).toEqual(["draining"])
+  expect(await Bun.file(registration + ".prepared").exists()).toBe(true)
+  expect(await fixture.signal()).toBe(stopSignal)
+})
+
+test("a draining stop without a handoff waits for steps that run tool calls", async () => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const existing = fixture.spawn("drain-tools")
+  await fixture.waitForFile()
+
+  await expect(run(stop({ file: registration, drain: 5 }))).rejects.toThrow("ses_tools running tool calls")
+  expect(await fixture.signal()).toBeUndefined()
+  expect(await Bun.file(registration + ".prepared").exists()).toBe(false)
+  existing.kill()
+  await existing.exited
+})
+
 test("stop escalates when the registration disappears before the process exits", async () => {
   await using fixture = await serviceFixture()
   const registration = fixture.registration
