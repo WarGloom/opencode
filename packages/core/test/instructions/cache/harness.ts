@@ -790,6 +790,7 @@ export class App {
           settled: () => Effect.void,
         })
         return SessionExecution.Service.of({
+          ...SessionExecution.noop,
           active: coordinator.active,
           isActive: coordinator.isActive,
           resume: coordinator.run,
