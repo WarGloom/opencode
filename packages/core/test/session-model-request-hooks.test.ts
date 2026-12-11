@@ -20,7 +20,7 @@ import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionSystemPrompt } from "@opencode/core/session/system-prompt"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { Context, DateTime, Effect, Ref, Stream } from "effect"
+import { Context, DateTime, Effect, Layer, Ref } from "effect"
 import PROMPT_ANTHROPIC from "../src/plugin/system-prompt/anthropic.txt"
 import PROMPT_GPT from "../src/plugin/system-prompt/gpt.txt"
 import PROMPT_GPT_6_2 from "../src/plugin/system-prompt/gpt-6.2.txt"
@@ -119,7 +119,7 @@ describe("SessionModelRequest HTTP hooks", () => {
           integrationID: Integration.ID.make("integration"),
         })
         const resolver = yield* ModelResolver.Service.pipe(
-          Effect.provide(ModelResolver.layer),
+          Effect.provide(Layer.fresh(ModelResolver.layer)),
           Effect.provideService(Provider.Service, { ...providers, get: () => Effect.succeed(provider) }),
           Effect.provideService(Integration.Service, {
             ...integrations,
