@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
-import { AI, LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { AI } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { Bus } from "@opencode/core/bus"
 import { Agent } from "@opencode/core/agent"
@@ -29,7 +30,7 @@ import { tempLocationLayer } from "./fixture/location"
 
 class AdmissionInterleave extends Context.Service<AdmissionInterleave, { effect: Effect.Effect<void> }>()("test/AdmissionInterleave") {}
 const model = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "idle-model", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+  languageModel({ id: "idle-model", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
   { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
 )
 const it = testEffect(Layer.unwrap(Effect.gen(function* () {
@@ -61,7 +62,7 @@ const it = testEffect(Layer.unwrap(Effect.gen(function* () {
       }) })
     })).pipe(Layer.provide(base)))),
   ]).pipe(Layer.merge(Layer.succeed(AdmissionInterleave, interleave)))
-})).pipe(Layer.provideMerge(TestLLM.testLayer())))
+})).pipe(Layer.provideMerge(TestLLM.layer())))
 
 const setup = Effect.gen(function* () {
   const llm = yield* TestLLM.Test
