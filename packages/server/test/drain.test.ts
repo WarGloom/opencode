@@ -15,8 +15,8 @@ import { Global } from "@opencode/util/global"
 import { Context, Effect, Fiber, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { AI } from "../../ai/src/effect"
-import { LanguageModel } from "../../ai/src/effect"
-import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
+import { ChatCompletions } from "../../ai/src/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { TestAI, TestLLM } from "../../ai/src/testing"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -29,9 +29,9 @@ it.live(
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()
       const location = Location.Ref.make({ directory: AbsolutePath.make(directory.path) })
-      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.testLayer()))
+      const llm = yield* TestLLM.Test.pipe(Effect.provide(TestLLM.layer()))
       const model = SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "drain-model", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+        languageModel({ id: "drain-model", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
         {
           capabilities: { tools: true, input: ["text"], output: ["text"] },
           cost: [],
