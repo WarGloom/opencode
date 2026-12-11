@@ -85,7 +85,6 @@ import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { McpInstructions } from "@opencode/core/mcp/instructions"
 import { SessionSystemPrompt } from "@opencode/core/session/system-prompt"
 import { ID, Model } from "@opencode/core/model"
-import { Credential } from "@opencode/schema/credential"
 import { Location } from "@opencode/core/location"
 import { Provider } from "@opencode/core/provider"
 import {
@@ -4205,7 +4204,7 @@ describe("SessionRunnerLLM", () => {
     s.currentModel = recoveryModel
     s.requests.length = 0
     yield* s.llm.push(
-      TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" })),
+      TestLLM.failAfter(contextOverflow("prompt too long")),
       TestLLM.text("## Objective\n- Recovered", "veto-summary"),
       TestLLM.text("Must not run", "veto-final"),
     )

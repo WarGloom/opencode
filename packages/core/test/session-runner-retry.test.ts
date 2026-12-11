@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { AIError, HttpContext, ProviderInternalError, RateLimitError, TransportError } from "@opencode/ai/effect"
+import { AIError, HttpContext } from "@opencode/ai/effect"
 import { Credential } from "@opencode/core/credential"
 import type { SessionRetry, SessionRetryConnection } from "@opencode/plugin/effect/session"
 import { ModelRetry } from "@opencode/core/model-retry"
@@ -65,7 +65,7 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("offers one exhausted retry hook only after the host retry budget", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
-      const cause = new AIError({ reason: new RateLimitError({ message: "limited" }) })
+      const cause = new AIError({ reason: new AIError.RateLimit({ message: "limited" }) })
       const exhausted: boolean[] = []
       const request = {
         ...input(cause),
@@ -84,7 +84,7 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("does not offer exhaustion when retry is declined", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
-      const cause = new AIError({ reason: new RateLimitError({ message: "limited" }) })
+      const cause = new AIError({ reason: new AIError.RateLimit({ message: "limited" }) })
       for (let i = 0; i < 10; i++) yield* policy(input(cause))
       let called = false
       const result = yield* policy({
@@ -100,7 +100,7 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("limits exhausted model selection to one call during the retry hook", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
-      const cause = new AIError({ reason: new RateLimitError({ message: "limited" }) })
+      const cause = new AIError({ reason: new AIError.RateLimit({ message: "limited" }) })
       const request = input(cause)
       for (let i = 0; i < 10; i++) yield* policy(request)
       let saved: SessionRetry["switchModel"]
@@ -227,7 +227,7 @@ describe("toSessionError", () => {
   })
 })
 
-const quota = new AIError({ reason: new RateLimitError({ message: "Weekly rate limit" }) })
+const quota = new AIError({ reason: new AIError.RateLimit({ message: "Weekly rate limit" }) })
 const servedKey = "credential:cred_a"
 const target = Credential.ID.make("cred_b")
 

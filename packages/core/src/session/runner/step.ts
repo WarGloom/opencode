@@ -283,7 +283,7 @@ export const make = Effect.gen(function* () {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,
             model: input.model.ref,
-            kind: legacyNames(streamFailure.reason).kind,
+            kind: streamFailure && legacyNames(streamFailure.reason).kind,
             message: streamFailure?.message,
           })
           return Outcome.Compacted()
