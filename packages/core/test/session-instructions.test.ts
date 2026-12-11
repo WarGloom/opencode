@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import { DateTime, Effect, Layer } from "effect"
-import { LanguageModel, SystemPart } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { SystemPart } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -171,14 +172,14 @@ const prepared = (sessionID: Session.ID, permissions: Permission.Ruleset = []) =
     const sources = yield* instructions.source({ sessionID, policy: Permission.Policy.fromRules(permissions) })
     yield* InstructionState.prepare(db, bus, sources, sessionID)
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({ id: "retention-fake", provider: "fake", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+      languageModel({ id: "retention-fake", provider: "fake", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
         cost: [],
         limit: { context: 200_000, output: 32_000 },
       },
     )
-    const history = yield* SessionHistory.entriesForRunner(db, sessionID, sources, model.ref)
+    const history = yield* SessionHistory.entriesForRunner(db, sessionID, sources, { ref: model.ref })
     const session = yield* store.get(sessionID)
     if (!session) return yield* Effect.die(new Error("Missing test Session"))
     return yield* request.primary({
