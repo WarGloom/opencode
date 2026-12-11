@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import { AI, AIError, HttpContext } from "@opencode/ai/effect"
 import { AIHttpClient } from "@opencode/core/effect/app-node-platform"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -82,7 +83,7 @@ const resolver = ModelResolver.layer.pipe(
 )
 const aiHttp = (http: Layer.Layer<HttpClient.HttpClient>) =>
   Layer.effect(AIHttpClient, Effect.service(HttpClient.HttpClient)).pipe(Layer.provide(http))
-const generateDeps = Layer.mergeAll(App.layer(), models, aiHttp(FetchHttpClient.layer))
+const generateDeps = Layer.mergeAll(App.layer(), models, aiHttp(FetchHttpClient.layer), ProviderConcurrency.layer)
 const it = testEffect(Generate.layer.pipe(Layer.provide(Layer.mergeAll(resolver, client, generateDeps))))
 const resolverIt = testEffect(resolver)
 const retryIt = testEffect(
@@ -270,7 +271,7 @@ testEffect(Layer.empty).effect("attributes each stateless completion without cre
       }
     }).pipe(
       Effect.provide(
-        Generate.layer.pipe(Layer.provide(Layer.mergeAll(App.layer(), resolver, native, models, aiHttp(http)))),
+        Generate.layer.pipe(Layer.provide(Layer.mergeAll(App.layer(), resolver, native, models, aiHttp(http), ProviderConcurrency.layer))),
       ),
     )
     expect(sessions).toHaveLength(2)
@@ -521,7 +522,7 @@ describe("image and decision generation", () => {
   const mediaIt = testEffect(
     Generate.layer.pipe(
       Layer.provide(
-        Layer.mergeAll(App.layer(), mediaResolver, AI.layer.pipe(Layer.provide(http)), mediaModels, aiHttp(http)),
+        Layer.mergeAll(App.layer(), mediaResolver, AI.layer.pipe(Layer.provide(http)), mediaModels, aiHttp(http), ProviderConcurrency.layer),
       ),
     ),
   )

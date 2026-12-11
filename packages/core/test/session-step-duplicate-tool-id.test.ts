@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import { ai, AI } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { Agent } from "@opencode/core/agent"
@@ -80,6 +81,7 @@ it.effect("settles a step whose provider repeats a tool call id", () =>
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),

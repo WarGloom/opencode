@@ -65,6 +65,7 @@ import {
 } from "./session/move.js"
 import { SessionModelTransport } from "./session/model-transport.js"
 import { aiClient } from "./effect/app-node-platform.js"
+import { ProviderConcurrency } from "./provider-concurrency.js"
 import { Snapshot } from "./snapshot.js"
 import { Session } from "./session/session.js"
 import { SessionDrain } from "./session/drain.js"
@@ -348,6 +349,7 @@ const layer = Layer.effect(
     const projects = yield* Project.Service
     const execution = yield* SessionExecution.Service
     const llm = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const transport = yield* SessionModelTransport.Service
     const store = yield* SessionStore.Service
     const instances = yield* Instance.Service
@@ -595,6 +597,7 @@ const layer = Layer.effect(
           Effect.provideService(Instance.Service, instances),
           Effect.provideService(Database.Service, database),
           Effect.provideService(AI.Service, llm),
+          Effect.provideService(ProviderConcurrency.Service, limiter),
           Effect.provideService(Bus.Service, bus),
         )
       }),
@@ -732,6 +735,7 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
     SessionExecution.node,
     SessionModelTransport.node,
     aiClient,
+    ProviderConcurrency.node,
     SessionStore.node,
     Instance.node,
     SessionInbox.node,

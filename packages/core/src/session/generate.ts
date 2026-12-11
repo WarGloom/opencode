@@ -20,6 +20,7 @@ import { SessionHistory } from "./history.js"
 import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { Model } from "../model.js"
+import { ProviderConcurrency } from "../provider-concurrency.js"
 import { Tool } from "@opencode/schema/tool"
 import type { Snapshot } from "../tool.js"
 import type { SessionRunnerModel } from "./runner/model.js"
@@ -84,6 +85,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
   const instances = yield* Instance.Service
   const database = yield* Database.Service
   const llm = yield* AI.Service
+  const limiter = yield* ProviderConcurrency.Service
   const bus = yield* Bus.Service
 
   return yield* Effect.gen(function* () {
@@ -150,15 +152,18 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: prepared.model.ref.providerID,
       modelID: prepared.model.ref.id,
     })
-    const send = llm.generate(prepared.prepared.request, prepared.prepared.options).pipe(ModelRetry.retry)
+    // Each attempt takes its own slot, so a retry backoff holds none.
+    const limited = <A, E, R>(request: Effect.Effect<A, E, R>) =>
+      limiter.run(prepared.model.ref.providerID, prepared.model.concurrency, request)
+    const send = limited(llm.generate(prepared.prepared.request, prepared.prepared.options)).pipe(ModelRetry.retry)
     // Providers or gateways that only accept tool_choice: "auto" reject named toolChoice (#45953). Fall back once to
     // "auto" with only the output tool offered, nudging the model to call it.
     const response = yield* input.output === undefined
       ? send
       : send.pipe(
           Effect.catchIf(isToolChoiceRejected, () =>
-            llm
-              .generate(
+            limited(
+              llm.generate(
                 {
                   ...prepared.prepared.request,
                   toolChoice: { type: "auto" },
@@ -168,8 +173,8 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
                   ],
                 },
                 prepared.prepared.options,
-              )
-              .pipe(ModelRetry.retry),
+              ),
+            ).pipe(ModelRetry.retry),
           ),
         )
     const usage = SessionUsage.record(response.usage, prepared.model.cost)

@@ -32,6 +32,7 @@ import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { aiClient } from "../effect/app-node-platform.js"
+import { ProviderConcurrency } from "../provider-concurrency.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { Model } from "../model.js"
@@ -301,6 +302,7 @@ export const layer = Layer.effect(
     const flags = yield* Flag.Service
     const jobs = yield* Job.Service
     const llm = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const catalog = yield* Model.Service
     const models = yield* SessionRunnerModel.Service
     const db = (yield* Database.Service).db
@@ -986,9 +988,16 @@ export const layer = Layer.effect(
       const sessionID = context.session.id
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
-      return llm.stream(request, prepared.options).pipe(
-        Stream.provideContext(prepared.context ?? Context.empty()),
-        Stream.runFoldEffect(
+      return limiter
+        .stream(
+          context.model.ref.providerID,
+          context.model.concurrency,
+          llm
+            .stream(request, prepared.options)
+            .pipe(Stream.provideContext(prepared.context ?? Context.empty())),
+        )
+        .pipe(
+          Stream.runFoldEffect(
           (): Streamed => ({ text: "" }),
           (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
             if (event.type === "text-delta") {
@@ -1185,6 +1194,7 @@ export const node = makeLocationNode({
     Flag.node,
     Job.node,
     aiClient,
+    ProviderConcurrency.node,
     Model.node,
     SessionModelRequest.node,
     SessionRunnerModel.node,

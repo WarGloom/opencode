@@ -27,6 +27,7 @@ import { HttpClient } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "./app.js"
 import { AIHttpClient, aiClient, aiHttpClient } from "./effect/app-node-platform.js"
+import { ProviderConcurrency } from "./provider-concurrency.js"
 import { Integration } from "./integration.js"
 import { ModelResolver } from "./model-resolver.js"
 import { Model } from "./model.js"
@@ -161,6 +162,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const app = yield* App.Service
     const llm = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const resolver = yield* ModelResolver.Service
     const models = yield* Model.Service
     const http = yield* AIHttpClient
@@ -172,14 +174,18 @@ export const layer = Layer.effect(
       if (!resolved && input.model) return yield* missing(input.model, "chat")
       if (!resolved)
         return yield* new UnavailableError({ message: "No model specified and no supported model is available" })
-      const response = yield* llm
-        .generate(
-          ai.request({
-            model: resolved.model,
-            prompt: input.prompt,
-            // Gateways require session attribution even for a stateless call; no Session is stored.
-            http: { headers: { "x-opencode-session": SessionID.create() }, fetch: resolved.fetch },
-          }),
+      const response = yield* limiter
+        .run(
+          resolved.ref.providerID,
+          resolved.concurrency,
+          llm.generate(
+            ai.request({
+              model: resolved.model,
+              prompt: input.prompt,
+              // Gateways require session attribution even for a stateless call; no Session is stored.
+              http: { headers: { "x-opencode-session": SessionID.create() }, fetch: resolved.fetch },
+            }),
+          ),
         )
         .pipe(
           ModelRetry.retryOneShot,
@@ -516,5 +522,5 @@ function providerError(ref: Model.Ref, error: AIError) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [App.node, ModelResolver.node, Model.node, aiClient, aiHttpClient],
+  deps: [App.node, ModelResolver.node, Model.node, aiClient, aiHttpClient, ProviderConcurrency.node],
 })
