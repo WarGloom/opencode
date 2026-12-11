@@ -34,6 +34,7 @@ import { HttpClient } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "./app.js"
 import { AIHttpClient, aiClient, aiHttpClient } from "./effect/app-node-platform.js"
+import { ProviderConcurrency } from "./provider-concurrency.js"
 import { Integration } from "./integration.js"
 import { ModelResolver } from "./model-resolver.js"
 import { Model } from "./model.js"
@@ -190,6 +191,7 @@ const defaultMaxTokens = (
 /** Stateless text generation shared by generate.text and Code Mode llm(). */
 export const text = Effect.fn("Generate.text")(function* (
   llm: AI.Interface,
+  limiter: ProviderConcurrency.Interface,
   model: ModelResolver.Resolved,
   input: {
     readonly prompt: string
@@ -219,7 +221,8 @@ export const text = Effect.fn("Generate.text")(function* (
     toolChoice: input.output === undefined ? undefined : { type: "tool", name: OUTPUT_TOOL },
   })
   const prepared = input.prepare ? yield* input.prepare(base) : { request: base, options: {} }
-  const send = (request: LLMRequest) => llm.generate(request, prepared.options).pipe(ModelRetry.retryOneShot)
+  const send = (request: LLMRequest) =>
+    limiter.run(model.ref.providerID, model.concurrency, llm.generate(request, prepared.options)).pipe(ModelRetry.retryOneShot)
   const response = yield* send(prepared.request).pipe(
     // Some providers reject named tool_choice (#45953). Offer just the output tool and ask for it explicitly.
     Effect.catchIf(
@@ -251,6 +254,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const app = yield* App.Service
     const llm = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const resolver = yield* ModelResolver.Service
     const models = yield* Model.Service
     const http = yield* AIHttpClient
@@ -262,7 +266,7 @@ export const layer = Layer.effect(
       if (!resolved && input.model) return yield* missing(input.model, "chat")
       if (!resolved)
         return yield* new UnavailableError({ message: "No model specified and no supported model is available" })
-      const response = yield* text(llm, resolved, input).pipe(
+      const response = yield* text(llm, limiter, resolved, input).pipe(
         Effect.mapError((error) => providerError(resolved.ref, error)),
       )
       return response.text
@@ -725,5 +729,5 @@ function providerError(ref: Model.Ref, error: AIError) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [App.node, ModelResolver.node, Model.node, aiClient, aiHttpClient],
+  deps: [App.node, ModelResolver.node, Model.node, aiClient, aiHttpClient, ProviderConcurrency.node],
 })

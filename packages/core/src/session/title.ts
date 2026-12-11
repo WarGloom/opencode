@@ -10,6 +10,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { aiClient } from "../effect/app-node-platform.js"
+import { ProviderConcurrency } from "../provider-concurrency.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
@@ -53,6 +54,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const llm = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const context = yield* SessionContext.Service
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
@@ -96,7 +98,7 @@ export const layer = Layer.effect(
       })
       if (prepared.event.result !== undefined) return prepared.event.result
       const metadataKey = prepared.request.model.api.metadataKey ?? prepared.request.model.provider
-      yield* llm.stream(prepared.request, prepared.options).pipe(
+      yield* limiter.stream(input.model.ref.providerID, input.model.concurrency, llm.stream(prepared.request, prepared.options)).pipe(
         Stream.runForEach((event) => {
           // Responses can classify a text block only when it ends; filter after the stream completes.
           if (event.type === "text-start" || event.type === "text-delta" || event.type === "text-end") {
@@ -200,5 +202,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, aiClient, SessionContext.node, SessionStore.node, Database.node],
+  deps: [Bus.node, aiClient, ProviderConcurrency.node, SessionContext.node, SessionStore.node, Database.node],
 })

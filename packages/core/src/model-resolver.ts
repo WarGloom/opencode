@@ -148,6 +148,8 @@ export interface Resolved {
   readonly chunkTimeout?: number | false
   /** An AI SDK provider's own `fetch`, which each request on the model sends through as its `http.fetch`. */
   readonly fetch?: typeof globalThis.fetch
+  /** Provider cap on simultaneous model requests across the server; omitted means no limit. */
+  readonly concurrency?: number
 }
 
 export type MediaError =
@@ -685,6 +687,7 @@ export const layer = Layer.effect(
         transport: Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
         fetch: Provider.isAISDK(runtimeInfo.package) ? AISDK.requestFetch(runtimeInfo.settings ?? {}) : undefined,
+        concurrency: provider?.settings?.concurrency,
       }
     })
     const loadMedia = Effect.fnUntraced(function* <K extends MediaModel["kind"]>(ref: Ref, kind: K) {

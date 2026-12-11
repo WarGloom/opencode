@@ -22497,6 +22497,12 @@
               }
             ]
           },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0,
+            "description": "Most model requests this provider serves at once across the whole server. Further requests wait in order; unset means no limit. A running tool, or a session waiting for a child, holds no slot."
+          },
           "headerTimeout": {
             "anyOf": [
               {
@@ -28370,6 +28376,12 @@
                 "enum": [false]
               }
             ]
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0,
+            "description": "Most model requests this provider serves at once across the whole server. Further requests wait in order; unset means no limit. A running tool, or a session waiting for a child, holds no slot."
           },
           "headerTimeout": {
             "anyOf": [

@@ -15,6 +15,7 @@ import { CodeModeTool } from "../../codemode/tool.js"
 import { Config } from "../../config.js"
 import { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
+import { ProviderConcurrency } from "../../provider-concurrency.js"
 import { Generate } from "../../generate.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
@@ -64,6 +65,7 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const context = yield* SessionContext.Service
     const ai = yield* AI.Service
+    const limiter = yield* ProviderConcurrency.Service
     const bus = yield* Bus.Service
     const database = Option.getOrUndefined(yield* Effect.serviceOption(Database.Service))
     const store = Option.getOrUndefined(yield* Effect.serviceOption(SessionStore.Service))
@@ -758,7 +760,7 @@ export const Plugin = {
       })
       const output = input.output
       const run = Effect.fnUntraced(function* (prompt: string) {
-        const result = yield* Generate.text(ai, selected, {
+        const result = yield* Generate.text(ai, limiter, selected, {
           prompt,
           system: input.system,
           output: output?.json,

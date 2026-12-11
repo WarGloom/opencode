@@ -99,7 +99,7 @@ export type SessionInboxSyntheticPayload = {
   text: string
   description?: string
   metadata?: { [x: string]: JsonValue }
-  origin?: "subagent-report"
+  origin?: "subagent-report" | "codemode"
 }
 
 export type SessionInboxCompactionPayload = {}
@@ -232,7 +232,7 @@ export type SessionInboxSyntheticPayload1 = {
   text: string
   description?: string
   metadata?: { [x: string]: any }
-  origin?: "subagent-report"
+  origin?: "subagent-report" | "codemode"
 }
 
 export type SessionMessageNative1 = { [x: string]: any }
@@ -1460,6 +1460,7 @@ export type SessionContextUsageWindow = {
 
 export type ProviderSettings = {
   timeout?: number | false
+  concurrency?: number
   headerTimeout?: number | false
   chunkTimeout?: number | false
   compaction?: ProviderCompaction
@@ -1475,6 +1476,7 @@ export type ModelSettings = { compaction?: ProviderCompaction; cache?: ProviderC
 
 export type ConfigProviderSettings = {
   timeout?: number | false
+  concurrency?: number
   headerTimeout?: number | false
   chunkTimeout?: number | false
   compaction?: ProviderCompaction

@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import { ai, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
@@ -56,6 +57,7 @@ for (const fixture of [
       let captures = 0
       let executions = 0
       const steps = yield* SessionStep.make.pipe(
+        Effect.provide(ProviderConcurrency.layer),
         Effect.provide(
           Layer.mock(Snapshot.Service)({
             capture: () => Effect.sync(() => (captures++ === 0 ? start : end)),
@@ -175,6 +177,7 @@ it.effect("records the cost the endpoint reports instead of the catalog price", 
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
@@ -257,6 +260,7 @@ const stopTwoTools = (how: {
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
@@ -418,6 +422,7 @@ it.live("stops a running sibling tool when another tool's permission is declined
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
@@ -520,6 +525,7 @@ const interruptOneOfTwoTools = (how: { handoff: boolean }) =>
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
@@ -647,6 +653,7 @@ const failTools = (locationClosed: boolean, ...errors: SessionModelRequest.Execu
     const sessionID = Session.ID.create()
     const assistantMessageID = SessionMessage.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
@@ -836,6 +843,7 @@ for (const finish of ["stop", "content-filter"] as const) {
         const sessionID = Session.ID.create()
         const assistantMessageID = SessionMessage.ID.create()
         const steps = yield* SessionStep.make.pipe(
+          Effect.provide(ProviderConcurrency.layer),
           Effect.provide(
             Layer.mock(Snapshot.Service)({
               capture: () => Effect.succeed(undefined),

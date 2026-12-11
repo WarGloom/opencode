@@ -110,6 +110,17 @@ describe("Config.Entry", () => {
     })
   })
 
+  test("round-trips the provider concurrency cap and rejects values that are not positive integers", () => {
+    const input = { providers: { custom: { settings: { concurrency: 3 } } } } as const
+    const decoded = Schema.decodeUnknownSync(Config.Info)(input)
+    expect(Schema.encodeSync(Config.Info)(decoded)).toEqual(input)
+    expect(Schema.encodeSync(Provider.Settings)(Schema.decodeUnknownSync(Provider.Settings)({}))).not.toHaveProperty(
+      "concurrency",
+    )
+    for (const concurrency of [0, -1, 1.5, "3"])
+      expect(() => Schema.decodeUnknownSync(Provider.Settings)({ concurrency })).toThrow()
+  })
+
   test("accepts disabled, fixed, and random web search selection", () => {
     const decode = Schema.decodeUnknownSync(Config.Info)
 

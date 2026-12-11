@@ -17,6 +17,7 @@ import { Command } from "../command.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { Database } from "../database/database.js"
+import { ProviderConcurrency } from "../provider-concurrency.js"
 import { aiClient, aiHttpClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
 import { ConfigCommandPlugin } from "../config/plugin/command.js"
@@ -179,6 +180,7 @@ const nodes = [
   Job.node,
   KV.node,
   aiClient,
+  ProviderConcurrency.node,
   aiHttpClient,
   Location.node,
   Machines.node,

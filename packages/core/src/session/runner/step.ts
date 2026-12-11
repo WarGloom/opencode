@@ -5,6 +5,7 @@ import type { Agent } from "@opencode/schema/agent"
 import { Cause, Clock, Context, Data, Deferred, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
 import { Bus } from "../../bus.js"
+import { ProviderConcurrency } from "../../provider-concurrency.js"
 import { Snapshot } from "../../snapshot.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -82,6 +83,7 @@ const RESULT_MISSING = { type: "tool.result-missing", message: "Provider did not
 export const make = Effect.gen(function* () {
   const bus = yield* Bus.Service
   const llm = yield* AI.Service
+  const limiter = yield* ProviderConcurrency.Service
   const snapshots = yield* Snapshot.Service
   const toolOutput = yield* ToolOutput.Service
 
@@ -150,9 +152,16 @@ export const make = Effect.gen(function* () {
     // A local execution starts only after its Tool.Called publication completes.
     // Read to the end, not just the finish event, so the next request can reuse this response.
     // The span covers only the provider stream, so model time separates from tools, which run in this consumer.
-    const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
-      Stream.provideContext(input.prepared.context ?? Context.empty()),
-      Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
+    // The slot is held until the response is read to the end, not while its tool calls run in their own fibers.
+    const gated = limiter.stream(
+      input.model.ref.providerID,
+      input.model.concurrency,
+      llm.stream(input.prepared.request, input.prepared.options).pipe(
+        Stream.provideContext(input.prepared.context ?? Context.empty()),
+        Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
+      ),
+    )
+    const providerStream = gated.pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
           if (publisher.providerFailed()) return

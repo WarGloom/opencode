@@ -44,6 +44,7 @@ import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
+import { ProviderConcurrency } from "../../provider-concurrency.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 
 const MAX_MEDIA_RECOVERIES = 4
@@ -733,6 +734,7 @@ export const node = makeLocationNode({
     LocationLifecycle.node,
     Environments.node,
     aiClient,
+    ProviderConcurrency.node,
     SessionContext.node,
     SessionModelTransport.node,
     SessionStore.node,

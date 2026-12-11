@@ -19,6 +19,7 @@ import { SessionCompaction } from "./compaction.js"
 import { SessionHistory } from "./history.js"
 import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
+import { ProviderConcurrency } from "../provider-concurrency.js"
 import type { SessionRunnerModel } from "./runner/model.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
@@ -67,6 +68,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
   const instances = yield* Instance.Service
   const database = yield* Database.Service
   const llm = yield* AI.Service
+  const limiter = yield* ProviderConcurrency.Service
   const bus = yield* Bus.Service
 
   return yield* Effect.gen(function* () {
@@ -118,7 +120,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: model.ref.providerID,
       modelID: model.ref.id,
     })
-    const response = yield* llm.generate(prepared.request, prepared.options).pipe(ModelRetry.retry)
+    const response = yield* limiter
+      .run(model.ref.providerID, model.concurrency, llm.generate(prepared.request, prepared.options))
+      .pipe(ModelRetry.retry)
     const usage = SessionUsage.record(response.usage, model.cost)
     yield* bus.publish(SessionEvent.UsageRecorded, { sessionID: session.id, source: "generate", ...usage })
     return { text: Message.text(response.message), ...usage }

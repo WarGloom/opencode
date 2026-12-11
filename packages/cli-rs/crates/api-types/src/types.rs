@@ -301,6 +301,8 @@ pub struct ProviderTls {
 pub struct ProviderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<ProviderSettingsTimeout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<i64>,
     #[serde(rename = "headerTimeout", default, skip_serializing_if = "Option::is_none")]
     pub header_timeout: Option<ProviderSettingsTimeout>,
     #[serde(rename = "chunkTimeout", default, skip_serializing_if = "Option::is_none")]
@@ -1142,6 +1144,13 @@ pub struct SessionSyntheticInput {
     pub resume: Option<Option<bool>>,
 }
 
+literal_enum! {
+SessionInboxSyntheticPayloadOrigin {
+    SubagentReport => "subagent-report",
+    Codemode => "codemode",
+}
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionInboxSyntheticPayload {
     pub text: String,
@@ -1150,7 +1159,7 @@ pub struct SessionInboxSyntheticPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<IndexMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    pub origin: Option<SessionInboxSyntheticPayloadOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14688,6 +14697,8 @@ impl ConfigEntryDocumentInfoWarming {
 pub struct ConfigProviderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<ProviderSettingsTimeout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<i64>,
     #[serde(rename = "headerTimeout", default, skip_serializing_if = "Option::is_none")]
     pub header_timeout: Option<ProviderSettingsTimeout>,
     #[serde(rename = "chunkTimeout", default, skip_serializing_if = "Option::is_none")]
