@@ -1,6 +1,6 @@
 import { Effect, Layer } from "effect"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../../ai/test/lib/model"
 import type { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -39,7 +39,7 @@ import { offlineModels } from "./models"
 import { tmpdirScoped } from "./tmpdir"
 import { testEffect } from "../lib/effect"
 
-const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Review complete", "review") })
+const llmLayer = TestLLM.layer({ fallback: TestLLM.text("Review complete", "review") })
 export const admissionTests = testEffect(
   Layer.merge(llmLayer, AppNodeBuilder.build(LayerNode.group([
     Session.node, Job.node, Bus.node, Database.node, KV.node, SessionStore.node, SessionInbox.node,
@@ -53,7 +53,7 @@ export const admissionTests = testEffect(
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
       resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "review", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+        languageModel({ id: "review", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
         { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
       )),
     })),
