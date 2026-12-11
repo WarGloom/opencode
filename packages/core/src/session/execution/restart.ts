@@ -158,7 +158,7 @@ export const layer = (options?: Options) =>
         )
       })
 
-const waitOfferedFor = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const waitOfferedFor = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const session = yield* store.get(sessionID)
         if (!session) return false
         return yield* Flag.Service.use((flags) => Effect.succeed(waitOffered(flags))).pipe(
