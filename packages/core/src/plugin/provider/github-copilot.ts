@@ -181,6 +181,18 @@ export const GithubCopilotPlugin = define({
     const login = yield* credentialSettings(ctx, "github-copilot", (value) =>
       value.type === "oauth" ? { baseURL: copilotBaseURL(value.metadata) } : {},
     )
+    // Register the env method before the first load starts, so the load can see its connection.
+    yield* ctx.integration.transform((editor) => {
+      editor.method.remove("github-copilot", { type: "key" })
+      // models.dev lists GITHUB_TOKEN, which git and Actions usually set without Copilot access. GitHub's Copilot CLI
+      // reads a dedicated token from COPILOT_GITHUB_TOKEN first.
+      editor.method.update({
+        integrationID: Provider.ID.githubCopilot,
+        method: { type: "env", names: ["COPILOT_GITHUB_TOKEN"] },
+      })
+      editor.method.update(oauth(ctx.app))
+    })
+
     const discovered = yield* ProviderRefresh.start({
       integrationID: "github-copilot",
       initial: {} as {
@@ -293,16 +305,6 @@ export const GithubCopilotPlugin = define({
       }),
     })
 
-    yield* ctx.integration.transform((editor) => {
-      editor.method.remove("github-copilot", { type: "key" })
-      // models.dev lists GITHUB_TOKEN, which git and Actions usually set without Copilot access. GitHub's Copilot CLI
-      // reads a dedicated token from COPILOT_GITHUB_TOKEN first.
-      editor.method.update({
-        integrationID: Provider.ID.githubCopilot,
-        method: { type: "env", names: ["COPILOT_GITHUB_TOKEN"] },
-      })
-      editor.method.update(oauth(ctx.app))
-    })
     yield* ctx.provider.transform((evt) => {
       const item = evt.get(Provider.ID.githubCopilot)
       if (!item) return
