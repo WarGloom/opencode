@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import { ai, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
@@ -131,6 +132,7 @@ const stop = Effect.fn(function* (
     }),
   )
   const steps = yield* SessionStep.make.pipe(
+    Effect.provide(ProviderConcurrency.layer),
     Effect.provide(
       Layer.mock(Snapshot.Service)({
         capture: () => Effect.succeed(undefined),

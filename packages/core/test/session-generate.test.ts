@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import {
   AI,
   AIError,
@@ -167,6 +168,7 @@ const it = testEffect(
       FSUtil.node,
       PluginHooks.node,
       aiClient,
+      ProviderConcurrency.node,
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
@@ -482,6 +484,7 @@ it.effect("regenerates a failed partial answer without mutating Session history"
     const result = yield* SessionGenerate.generate({ session, prompt: "Summarize privately" }).pipe(
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(AI.Service, TestAI.make(llm)),
+      Effect.provide(ProviderConcurrency.layer),
       Effect.forkChild({ startImmediately: true }),
     )
     yield* llm.wait(1)

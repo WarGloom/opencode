@@ -7,6 +7,7 @@
 // (`bun packages/core/perf/snapshot.ts medium`), and reset to their first commit when a block prepares one. The
 // snapshot store is a fresh folder per block.
 import { $ } from "bun"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import fs from "fs/promises"
 import { mkdirSync, realpathSync, rmSync } from "fs"
 import os from "os"
@@ -289,7 +290,7 @@ export async function session(snapshots: "on" | "off", ttft: number) {
         .insert(SessionTable)
         .values({ id: sessionID, project_id: Project.ID.global, slug: "bench", directory: state.dir, version: "bench" })
         .run()
-      const steps = yield* SessionStep.make
+      const steps = yield* SessionStep.make.pipe(Effect.provide(ProviderConcurrency.layer))
       let edits = 0
       for (const kind of trace) {
         const call = `call-${edits}-${kind}-${Math.random().toString(36).slice(2)}`

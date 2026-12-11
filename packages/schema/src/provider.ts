@@ -3,7 +3,7 @@ export * as Provider from "./provider.js"
 import { Effect, Schema } from "effect"
 import { Integration } from "./integration.js"
 import { ProviderCompatibility } from "./model-compatibility.js"
-import { optional, statics } from "./schema.js"
+import { optional, PositiveInt, statics } from "./schema.js"
 import { ephemeral, inventory } from "./event.js"
 
 export const ID = Schema.String.pipe(
@@ -91,6 +91,10 @@ export type Tls = typeof Tls.Type
 export const Settings = Schema.StructWithRest(
   Schema.Struct({
     timeout: Timeout,
+    concurrency: PositiveInt.annotate({
+      description:
+        "Most model requests this provider serves at once across the whole server. Further requests wait in order; unset means no limit. A running tool, or a session waiting for a child, holds no slot.",
+    }).pipe(optional),
     headerTimeout: Timeout,
     chunkTimeout: Timeout,
     compaction: Compaction.pipe(optional),
