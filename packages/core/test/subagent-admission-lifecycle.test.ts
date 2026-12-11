@@ -1,7 +1,8 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Scope, Exit } from "effect"
-import { AI, AIError, InvalidRequestError, LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { AI, AIError } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { TestAI, TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -139,7 +140,7 @@ describe("subagent admission lifecycle", () => {
           SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
       select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
             resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-              LanguageModel.make({ id: "review", provider: "test", api: OpenAIChat.api.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+              languageModel({ id: "review", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
               { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
             )),
           })),
@@ -269,7 +270,7 @@ describe("subagent admission lifecycle", () => {
     const { sessions, host, input, parent, llm } = yield* admissionFixture
     yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
     const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "continue-after-failure", target: { kind: "create" } })
-    yield* llm.push(TestLLM.failAfter(new AIError({ reason: new InvalidRequestError({ message: "Individual quota reached" }) })))
+    yield* llm.push(TestLLM.failAfter(new AIError({ reason: new AIError.InvalidRequest({ message: "Individual quota reached" }) })))
     // A runtime fallback continues the child after its run failed, before the job observes the settled child.
     const execution = yield* SessionExecution.Service
     const recovery = execution.recovery
