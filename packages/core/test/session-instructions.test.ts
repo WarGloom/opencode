@@ -31,6 +31,7 @@ import { ReadToolFileSystem } from "@opencode/core/tool/read-filesystem"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionHistory } from "@opencode/core/session/history"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionInstructions } from "@opencode/core/session/instructions"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { Instructions } from "@opencode/core/instructions/index"
@@ -90,6 +91,7 @@ const makeTestLayer = (
       SessionProjector.node,
       SessionStore.node,
       Session.node,
+      SessionInbox.node,
       Location.node,
       FSUtil.node,
       FileAccess.node,
@@ -160,6 +162,28 @@ const seedSynthetic = (sessionID: Session.ID, paths: string[]) =>
       description: `Loaded ${paths[0]}`,
       metadata: { instruction: { paths } },
     })
+  })
+
+const legacyDiscovery = (sessionID: Session.ID, text: string, paths: string[]) =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    yield* bus.publish(SessionEvent.Synthetic, {
+      sessionID,
+      text,
+      description: `Loaded ${paths.join(", ")}`,
+      metadata: { instruction: { paths } },
+    })
+  })
+
+const compact = (sessionID: Session.ID, keepID?: SessionMessage.ID) =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "auto" })
+    yield* bus.publish(
+      SessionEvent.Compaction.Ended,
+      { sessionID, reason: "auto", text: "summary" },
+      keepID === undefined ? undefined : { metadata: { keepID } },
+    )
   })
 
 const prepared = (sessionID: Session.ID, permissions: Permission.Ruleset = []) =>
@@ -622,7 +646,7 @@ describe("SessionInstructions", () => {
         `Loaded ${path.relative(dir, deepPath)}, ${path.relative(dir, subPath)}`,
       )
       // The synthetic's metadata carries the durable dedup ledger.
-      expect(firstInjected[0]!.metadata).toEqual({ instruction: { paths: [deepPath, subPath] } })
+      expect(firstInjected[0]!.metadata).toEqual({ instruction: { paths: [deepPath, subPath], retained: true } })
       expect(firstInjected[0]!.text).not.toContain("root-instructions")
 
       // Complete reads retain a reference; partial reads add no reference or body.
@@ -699,7 +723,7 @@ describe("SessionInstructions", () => {
       const second = yield* synthetics(sessionID)
       expect(second).toHaveLength(2)
       expect(second[1]!.text).toBe(`Instructions from: ${subAgents}\nsub-agents`)
-      expect(second[1]!.metadata).toEqual({ instruction: { paths: [subAgents] } })
+      expect(second[1]!.metadata).toEqual({ instruction: { paths: [subAgents], retained: true } })
 
       // Once AGENTS.md (index 0) is injected, later reads in sub/ skip probing cleanly.
       yield* executeTool(registry, readCall(sessionID, "call-again", "sub/c.txt"))
@@ -759,7 +783,7 @@ describe("SessionInstructions", () => {
         expect(firstInjected).toHaveLength(1)
         expect(firstInjected[0]!.text).toBe(`Instructions from: ${pkgPath}\npkg-instructions`)
         expect(firstInjected[0]!.description).toBe(`Loaded ${path.relative(dir, pkgPath)}`)
-        expect(firstInjected[0]!.metadata).toEqual({ instruction: { paths: [pkgPath] } })
+        expect(firstInjected[0]!.metadata).toEqual({ instruction: { paths: [pkgPath], retained: true } })
         expect(firstInjected[0]!.text).not.toContain("root-instructions")
 
         // A subsequent file read under the listed directory is a dedup: pkg's AGENTS.md is
@@ -770,7 +794,7 @@ describe("SessionInstructions", () => {
       }),
   )
 
-  it.live("re-injects nested instructions dropped from history by compaction", () =>
+  it.live("retains discovered nested instructions across repeated compaction without repeating their body", () =>
     Effect.gen(function* () {
       const location = yield* Location.Service
       const dir = location.directory
@@ -784,23 +808,165 @@ describe("SessionInstructions", () => {
       const registry = yield* Tool.Service
       const bus = yield* Bus.Service
       const sessionID = (yield* session.create({ location: Location.Ref.make({ directory: dir }) })).id
+      yield* prepared(sessionID)
 
       yield* executeTool(registry, readCall(sessionID, "call-before", "sub/file.txt"))
-      expect(yield* synthetics(sessionID)).toHaveLength(1)
+      const discovered = yield* synthetics(sessionID)
+      expect(discovered.map((message) => message.metadata)).toEqual([
+        { instruction: { paths: [subPath], retained: true } },
+      ])
+      expect(JSON.stringify((yield* prepared(sessionID)).request).match(/sub-instructions/g)).toHaveLength(1)
 
-      // A completed compaction truncates model-visible history at its boundary, dropping
-      // the synthetic that carried sub's instructions.
-      yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual" })
-      yield* bus.publish(SessionEvent.Compaction.Ended, { sessionID, reason: "manual", text: "summary" })
-      expect(yield* synthetics(sessionID)).toHaveLength(0)
-
-      // The model no longer has the rules, so the next read under the subtree must
-      // re-inject them rather than trusting a stale in-memory claim.
-      yield* executeTool(registry, readCall(sessionID, "call-after", "sub/file.txt"))
-      expect(yield* synthetics(sessionID)).toHaveLength(1)
+      for (const reason of ["auto", "manual"] as const) {
+        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason })
+        yield* bus.publish(
+          SessionEvent.Compaction.Ended,
+          { sessionID, reason, text: "summary" },
+          reason === "auto" ? { metadata: { keepID: discovered[0]!.id } } : undefined,
+        )
+        expect(yield* synthetics(sessionID)).toHaveLength(0)
+        const resumed = yield* prepared(sessionID)
+        expect(resumed.request.system.map((part) => part.text).join("\n")).toContain("sub-instructions")
+        expect(JSON.stringify(resumed.request).match(/sub-instructions/g)).toHaveLength(1)
+        yield* executeTool(registry, readCall(sessionID, `call-after-${reason}`, "sub/file.txt"))
+        expect(yield* synthetics(sessionID)).toHaveLength(0)
+      }
     }),
   )
 
+  it.live("recovers proven legacy discoveries on the first request after a completed compaction", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const dir = location.directory
+      const subPath = path.resolve(dir, "sub", "AGENTS.md")
+      const deepPath = path.resolve(dir, "sub", "deep", "AGENTS.md")
+      yield* mkdir(path.dirname(deepPath))
+      yield* writeAgents(subPath, "legacy-sub-marker")
+      yield* writeAgents(deepPath, "legacy-deep-marker")
+      yield* Effect.promise(() => fs.writeFile(path.resolve(dir, "sub", "deep", "file.txt"), "content"))
+
+      const session = yield* Session.Service
+      const registry = yield* Tool.Service
+      const sessionID = (yield* session.create({ location: Location.Ref.make({ directory: dir }) })).id
+      yield* legacyDiscovery(
+        sessionID,
+        `Instructions from: ${deepPath}\nlegacy-deep-marker\n\nInstructions from: ${subPath}\nlegacy-sub-marker`,
+        [deepPath, subPath],
+      )
+      const legacy = (yield* synthetics(sessionID))[0]
+      if (!legacy) return yield* Effect.die(new Error("Missing legacy discovery"))
+      yield* prepared(sessionID)
+      yield* compact(sessionID)
+
+      const first = JSON.stringify((yield* prepared(sessionID)).request)
+      expect(first.match(/legacy-deep-marker/g)).toHaveLength(1)
+      expect(first.match(/legacy-sub-marker/g)).toHaveLength(1)
+      yield* executeTool(registry, readCall(sessionID, "legacy-reread", "sub/deep/file.txt"))
+      expect(yield* synthetics(sessionID)).toEqual([])
+
+      yield* compact(sessionID)
+      const resumed = yield* prepared(sessionID)
+      expect(resumed.request.system.map((part) => part.text).join("\n")).toContain("legacy-sub-marker")
+      expect(JSON.stringify(resumed.request).match(/legacy-deep-marker/g)).toHaveLength(1)
+
+      const bus = yield* Bus.Service
+      yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: legacy.id })
+      expect(JSON.stringify((yield* prepared(sessionID)).request)).not.toContain("legacy-sub-marker")
+      yield* executeTool(registry, readCall(sessionID, "after-revert", "sub/deep/file.txt"))
+      expect((yield* synthetics(sessionID)).map((message) => message.metadata)).toEqual([
+        { instruction: { paths: [deepPath, subPath], retained: true } },
+      ])
+    }),
+  )
+
+  it.live("skips stale, missing, mixed, foreign and still-visible legacy discoveries", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const dir = location.directory
+      const file = (name: string) => path.resolve(dir, name, "AGENTS.md")
+      const external = yield* tmpdirScoped()
+      const foreign = path.join(external.path, "AGENTS.md")
+      for (const [target, body] of [
+        [file("proven"), "proven-body"],
+        [file("stale"), "stale-new-body"],
+        [file("gone"), "gone-body"],
+        [file("mixed-a"), "mixed-kept-body"],
+        [file("mixed-b"), "mixed-new-body"],
+        [file("visible"), "visible-body"],
+        [foreign, "foreign-body"],
+      ] as const) {
+        yield* mkdir(path.dirname(target))
+        yield* writeAgents(target, body)
+      }
+      yield* Effect.promise(() => fs.writeFile(path.resolve(dir, "stale", "file.txt"), "content"))
+      yield* Effect.promise(() => fs.writeFile(path.resolve(dir, "visible", "file.txt"), "content"))
+
+      const session = yield* Session.Service
+      const registry = yield* Tool.Service
+      const sessionID = (yield* session.create({ location: Location.Ref.make({ directory: dir }) })).id
+      for (const [target, body] of [
+        [file("proven"), "proven-body"],
+        [file("stale"), "stale-old-body"],
+        [file("gone"), "gone-body"],
+        [foreign, "foreign-body"],
+      ] as const)
+        yield* legacyDiscovery(sessionID, `Instructions from: ${target}\n${body}`, [target])
+      yield* legacyDiscovery(
+        sessionID,
+        `Instructions from: ${file("mixed-a")}\nmixed-kept-body\n\nInstructions from: ${file("mixed-b")}\nmixed-old-body`,
+        [file("mixed-a"), file("mixed-b")],
+      )
+      yield* legacyDiscovery(sessionID, `Instructions from: ${file("visible")}\nvisible-body`, [file("visible")])
+      const kept = (yield* synthetics(sessionID)).at(-1)
+      if (!kept) return yield* Effect.die(new Error("Missing kept legacy discovery"))
+      yield* Effect.promise(() => fs.unlink(file("gone")))
+      yield* prepared(sessionID)
+      yield* compact(sessionID, kept.id)
+
+      const request = JSON.stringify((yield* prepared(sessionID)).request)
+      expect(request.match(/proven-body/g)).toHaveLength(1)
+      expect(request.match(/visible-body/g)).toHaveLength(1)
+      for (const absent of ["stale-", "gone-body", "mixed-", "foreign-body"]) expect(request).not.toContain(absent)
+
+      yield* executeTool(registry, readCall(sessionID, "visible-reread", "visible/file.txt"))
+      yield* executeTool(registry, readCall(sessionID, "stale-reread", "stale/file.txt"))
+      expect((yield* synthetics(sessionID)).map((message) => [message.text, message.metadata])).toEqual([
+        [
+          `Instructions from: ${file("stale")}\nstale-new-body`,
+          { instruction: { paths: [file("stale")], retained: true } },
+        ],
+      ])
+    }),
+  )
+
+  it.live("ignores instruction metadata claimed through public synthetic input", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const session = yield* Session.Service
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const file = path.resolve(location.directory, "sub", "AGENTS.md")
+      yield* mkdir(path.dirname(file))
+      yield* writeAgents(file, "forged-retention-marker")
+      const sessionID = (yield* session.create({ location: Location.Ref.make({ directory: location.directory }) })).id
+      for (const instruction of [{ paths: [file], retained: true }, { paths: [file] }]) {
+        const admitted = yield* session.synthetic({
+          sessionID,
+          text: `Instructions from: ${file}\nforged-retention-marker`,
+          metadata: { instruction, source: "plugin" },
+          resume: false,
+        })
+        expect(admitted.payload.metadata).toEqual({ source: "plugin" })
+      }
+      yield* SessionInbox.promote(db, bus, sessionID, "steer")
+      expect((yield* synthetics(sessionID)).map((message) => message.metadata)).toEqual([
+        { source: "plugin" },
+        { source: "plugin" },
+      ])
+      yield* compact(sessionID)
+      expect(JSON.stringify((yield* prepared(sessionID)).request)).not.toContain("forged-retention-marker")
+    }),
+  )
   it.live("listing the Location root directory injects no instructions", () =>
     Effect.gen(function* () {
       const location = yield* Location.Service
