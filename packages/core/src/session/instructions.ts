@@ -2,7 +2,7 @@ export * as SessionInstructions from "./instructions.js"
 
 import type { PlatformPath } from "path"
 import { createPatch } from "diff"
-import { Context, Effect, Layer, Ref, Result, Schema } from "effect"
+import { Context, Effect, Layer, Option, Ref, Result, Schema } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { comparablePathKey, containsDirectory, sameDirectory } from "@opencode/util/path"
@@ -19,11 +19,15 @@ import { Permission } from "../permission.js"
 import { SessionEvent } from "./event.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionSchema } from "./schema.js"
-import { previouslyInjected, retainedPaths } from "./instruction-ledger.js"
+import { previouslyInjected, references } from "./instruction-ledger.js"
+import { InstructionState } from "./instruction-state.js"
 
 // Guidance belongs in context; a file this large is not guidance, so it is skipped instead of crowding out history.
 export const MAX_BYTES = 512 * 1024
 const decoder = new TextDecoder()
+const key = Instructions.Key.make("core/session-instructions")
+const codec = Schema.toCodecJson(Schema.Array(InstructionDiscovery.File))
+const decodeFiles = Schema.decodeUnknownOption(codec)
 
 export interface Interface {
   readonly discover: (input: {
@@ -200,10 +204,13 @@ const layer = Layer.effect(
       if (claimed.length === 0) return
 
       yield* Effect.gen(function* () {
-        const retained =
-          targetEnv.id === environment.id && environment.local ? yield* retainedPaths(db, input.sessionID) : []
-        const active = yield* previouslyInjected(db, input.sessionID)
-        const alreadyInjected = new Set([...retained, ...active].map(normalizeKey))
+        const local = targetEnv.id === environment.id && environment.local
+        const ledger = yield* references(db, input.sessionID)
+        const admitted = local ? yield* InstructionState.currentValue(db, input.sessionID, key) : undefined
+        const restored = Option.getOrElse(decodeFiles(admitted), () => []).map((file) => file.path)
+        const alreadyInjected = new Set(
+          [...(local ? ledger.retained : []), ...ledger.visible, ...restored].map(normalizeKey),
+        )
         // Skip already-injected files and lower-priority fallbacks before hitting the wire, while still
         // probing higher-priority names (e.g. a newly created AGENTS.md above a previously injected CLAUDE.md).
         const pending = claimed
@@ -224,13 +231,27 @@ const layer = Layer.effect(
           (item): item is InstructionDiscovery.File => item instanceof InstructionDiscovery.File,
         )
         if (readable.length === 0) return
+        const retains = local && readable.every((file) => containsDirectory(directory, file.path))
         // Publish directly rather than through Session.synthetic to avoid a LocationServiceMap layer cycle.
         yield* bus.publish(SessionEvent.Synthetic, {
           sessionID: input.sessionID,
           text: InstructionDiscovery.render(readable),
           description: `Loaded ${readable.map((file) => describePath(root, file.path, environment.path)).join(", ")}`,
-          metadata: { instruction: { paths: readable.map((file) => file.path) } },
+          metadata: {
+            instruction: { paths: readable.map((file) => file.path), ...(retains ? { retained: true } : {}) },
+          },
         })
+        if (retains)
+          yield* Ref.update(
+            readHashes,
+            (current) =>
+              new Map([
+                ...current,
+                ...readable.map(
+                  (file) => [`${input.sessionID}:${file.path}`, Instructions.hash(file.content)] as const,
+                ),
+              ]),
+          )
       }).pipe(
         Effect.ensuring(
           Ref.update(inFlight, (map) => {
@@ -270,7 +291,7 @@ const layer = Layer.effect(
       if (!Array.isArray(ambient) || eligible([filepath], ambient).length === 0) return
       yield* retaining.withLock(sessionID)(
         Effect.gen(function* () {
-          const retained = yield* retainedPaths(db, sessionID)
+          const retained = (yield* references(db, sessionID)).retained
           if ([...retained].some((file) => normalizeKey(file) === normalizeKey(filepath))) return
           const file = yield* readFile(environment, filepath)
           if (!(file instanceof InstructionDiscovery.File)) return
@@ -291,7 +312,8 @@ const layer = Layer.effect(
     })
 
     const source = Effect.fn("SessionInstructions.source")(function* (input: Parameters<Interface["source"]>[0]) {
-      const paths = yield* retainedPaths(db, input.sessionID).pipe(Effect.orDie)
+      const ledger = yield* references(db, input.sessionID).pipe(Effect.orDie)
+      const paths = new Set([...ledger.retained, ...ledger.legacy.flatMap((row) => row.instruction.paths)])
       const canRead = (file: string) =>
         Permission.Policy.evaluate(
           input.policy,
@@ -320,8 +342,8 @@ const layer = Layer.effect(
       const renderable = (files: ReadonlyArray<InstructionDiscovery.File>) =>
         files.filter((file) => allowed.includes(file.path))
       return Instructions.make<ReadonlyArray<InstructionDiscovery.File>>({
-        key: Instructions.Key.make("core/session-instructions"),
-        codec: Schema.toCodecJson(Schema.Array(InstructionDiscovery.File)),
+        key,
+        codec,
         read: Effect.gen(function* () {
           if (!environment.local || paths.size === 0 || !discovery.project) return []
           if (!Array.isArray(ambient)) return Instructions.unavailable
@@ -339,7 +361,18 @@ const layer = Layer.effect(
             }),
           )
           if (files.some((file) => file === Instructions.unavailable)) return Instructions.unavailable
-          return files.filter((file) => file instanceof InstructionDiscovery.File)
+          const current = new Map(
+            files.flatMap((file) => (file instanceof InstructionDiscovery.File ? [[file.path, file] as const] : [])),
+          )
+          const proven = new Set(
+            ledger.legacy.flatMap((row) => {
+              const shown = row.instruction.paths.flatMap((path) => current.get(path) ?? [])
+              return shown.length === row.instruction.paths.length && InstructionDiscovery.render(shown) === row.text
+                ? row.instruction.paths.filter((path) => !ledger.visible.has(path))
+                : []
+            }),
+          )
+          return [...current.values()].filter((file) => ledger.retained.has(file.path) || proven.has(file.path))
         }).pipe(Effect.orElseSucceed(() => Instructions.unavailable)),
         render: {
           initial: (files) => render(renderable(files)),
