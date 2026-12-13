@@ -228,6 +228,16 @@ export const current = Effect.fn("InstructionState.current")(function* (
   return (yield* find(db, sessionID))?.current_values
 })
 
+export const currentValue = Effect.fn("InstructionState.currentValue")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  key: Instructions.Key,
+) {
+  const hash = (yield* find(db, sessionID))?.current_values[key]
+  if (hash === undefined) return undefined
+  return requireBlob(yield* loadBlobs(db, [hash]), hash)
+})
+
 /** Where the current baseline starts; updates before it are already folded into the baseline. */
 export const epochStart = Effect.fn("InstructionState.epochStart")(function* (
   db: DatabaseService,
