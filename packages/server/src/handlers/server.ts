@@ -1,5 +1,5 @@
 import { hostname } from "node:os"
-import { Effect } from "effect"
+import { Duration, Effect } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { PersistentPty } from "@opencode/core/persistent-pty"
