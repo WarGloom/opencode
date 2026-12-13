@@ -150,7 +150,6 @@ const deliver = (input: {
   readonly id: string
   readonly jobs: Job.Interface
   readonly synthetic: Synthetic
-  readonly output: ToolOutput.Interface
   readonly sessionID: SessionSchema.ID
   readonly notificationID: SessionMessage.ID
   readonly worker: boolean
@@ -185,22 +184,7 @@ const deliver = (input: {
       yield* input.jobs.completeBackground(input.notificationID)
       return
     }
-    // Synthetic messages carry text. Keep the script's file results accessible without putting base64 in its inbox.
-    const exit = info.status === "cancelled" ? undefined : yield* Deferred.await(input.result).pipe(Effect.exit)
-    const files = exit && Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
-    const paths = yield* Effect.forEach(files, (file) => {
-      const prefix = `data:${file.mime};base64,`
-      if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
-      const ext = extension(file.mime)
-      return input.output
-        .save(Buffer.from(file.uri.slice(prefix.length), "base64"), ext ? `.${ext}` : "")
-        .pipe(Effect.catchDefect(() => Effect.succeed(`Could not save ${file.mime} attachment.`)))
-    })
-    const message = notice(
-      paths.length
-        ? { ...info, output: yield* truncate(input.output, [info.output ?? info.error, ...paths].join("\n")) }
-        : info,
-    )
+    const message = notice(info)
     yield* input
       .synthetic(
         {
