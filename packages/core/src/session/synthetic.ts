@@ -3,6 +3,7 @@ export * as SessionSynthetic from "./synthetic.js"
 import { Effect } from "effect"
 import { NotFoundError, SyntheticConflictError } from "./error.js"
 import { SessionInbox } from "./inbox.js"
+import { InstructionMetadata } from "./instruction-metadata.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 import type { SessionStore } from "./store.js"
@@ -39,7 +40,7 @@ export const make = (
           payload: SessionInbox.SyntheticPayload.make({
             text: input.text,
             description: input.description,
-            metadata: input.metadata,
+            metadata: input.metadata && InstructionMetadata.withoutInstruction(input.metadata),
             ...(origin ? { origin } : {}),
           }),
         },
