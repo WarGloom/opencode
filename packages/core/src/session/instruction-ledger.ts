@@ -1,19 +1,13 @@
 import { and, asc, eq } from "drizzle-orm"
-import { Effect, Option, Schema } from "effect"
+import { Effect } from "effect"
 import type { Database } from "../database/database.js"
 import { SessionHistory } from "./history.js"
+import { InstructionMetadata } from "./instruction-metadata.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionMessageTable } from "./sql.js"
 
-export const Metadata = Schema.Struct({
-  instruction: Schema.Struct({
-    paths: Schema.Array(Schema.String),
-    retained: Schema.optional(Schema.Literal(true)),
-  }),
-})
-
-export const retainedPaths = Effect.fn("SessionInstructions.retainedPaths")(function* (
+export const references = Effect.fn("SessionInstructions.references")(function* (
   db: Database.Interface["db"],
   sessionID: SessionSchema.ID,
 ) {
@@ -24,14 +18,21 @@ export const retainedPaths = Effect.fn("SessionInstructions.retainedPaths")(func
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const messages = yield* Effect.forEach(rows, SessionHistory.decodeMessageRow)
-  return new Set(
-    messages.flatMap((message) => {
-      if (message.type !== "synthetic") return []
-      const metadata = Option.getOrUndefined(Schema.decodeUnknownOption(Metadata)(message.metadata))
-      return metadata?.instruction.retained ? metadata.instruction.paths : []
-    }),
+  const start = yield* SessionHistory.visibleStart(db, sessionID)
+  const messages = yield* Effect.forEach(rows, (row) =>
+    SessionHistory.decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
   )
+  const entries = messages.flatMap((entry) => {
+    if (entry.message.type !== "synthetic") return []
+    const instruction = InstructionMetadata.instruction(entry.message.metadata)
+    if (!instruction) return []
+    return [{ instruction, text: entry.message.text, shown: start === undefined || entry.seq >= start }]
+  })
+  return {
+    retained: new Set(entries.flatMap((entry) => (entry.instruction.retained ? entry.instruction.paths : []))),
+    visible: new Set(entries.flatMap((entry) => (entry.shown ? entry.instruction.paths : []))),
+    legacy: entries.filter((entry) => !entry.instruction.retained && !entry.shown),
+  }
 })
 
 export const previouslyInjected = Effect.fn("SessionInstructions.previouslyInjected")(function* (
@@ -42,9 +43,6 @@ export const previouslyInjected = Effect.fn("SessionInstructions.previouslyInjec
   return new Set(
     history
       .filter((message): message is SessionMessage.Synthetic => message.type === "synthetic")
-      .flatMap(
-        (message) =>
-          Option.getOrUndefined(Schema.decodeUnknownOption(Metadata)(message.metadata))?.instruction.paths ?? [],
-      ),
+      .flatMap((message) => InstructionMetadata.instruction(message.metadata)?.paths ?? []),
   )
 })
