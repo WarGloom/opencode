@@ -85,7 +85,8 @@ export const layer = Layer.effect(
     const unrelatedDirectories = Effect.fn("ConfigPluginSource.unrelatedDirectories")(function* (target: string) {
       const root = yield* fs.resolve(target)
       const kept = new Set<string>()
-      for (const entry of Object.values(Host.resolve({ directory: target }))) {
+      const entrypoints = Host.resolve({ directory: target })
+      for (const entry of [entrypoints.server, entrypoints.tui, entrypoints.rpc]) {
         if (entry === undefined) continue
         const relative = path.relative(root, yield* fs.resolve(fileURLToPath(entry)))
         kept.add(relative.split(path.sep)[0] ?? relative)
