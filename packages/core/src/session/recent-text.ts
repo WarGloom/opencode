@@ -1,5 +1,6 @@
 export * as SessionRecentText from "./recent-text.js"
 
+import { InstructionMetadata } from "./instruction-metadata.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
 
@@ -55,7 +56,7 @@ export const messageToText = (message: SessionMessage.Info | SessionStored.User)
         .join("\n")
 
     case "synthetic":
-      return `[Synthetic context]: ${message.text}`
+      return InstructionMetadata.instruction(message.metadata)?.retained ? "" : `[Synthetic context]: ${message.text}`
 
     case "skill":
       return `[Skill activated: ${message.name}]\n${message.text}`

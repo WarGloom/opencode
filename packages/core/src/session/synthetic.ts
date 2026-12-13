@@ -5,6 +5,7 @@ import { Effect } from "effect"
 import { Database } from "../database/database.js"
 import { NotFoundError, SyntheticConflictError } from "./error.js"
 import { SessionInbox } from "./inbox.js"
+import { InstructionMetadata } from "./instruction-metadata.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionInboxTable } from "./sql.js"
@@ -39,7 +40,7 @@ export const make = Effect.fnUntraced(function* (wake: (id: SessionSchema.ID) =>
           payload: SessionInbox.SyntheticPayload.make({
             text: input.text,
             description: input.description,
-            metadata: input.metadata,
+            metadata: input.metadata && InstructionMetadata.withoutInstruction(input.metadata),
             ...(origin ? { origin } : {}),
           }),
         },
