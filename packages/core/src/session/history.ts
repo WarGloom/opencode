@@ -501,6 +501,28 @@ export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
   return yield* Effect.forEach(rows, decodeMessageRow, { concurrency: 1 })
 })
 
+export const visibleStart = Effect.fn("SessionHistory.visibleStart")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const compaction = yield* latestCompaction(db, sessionID, "latest")
+  if (!compaction) return undefined
+  const keepID = (yield* db
+    .select({ keepID: sql<unknown>`json_extract(${SessionMessageTable.data}, '$.metadata.keepID')` })
+    .from(SessionMessageTable)
+    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.seq, compaction.seq)))
+    .get()
+    .pipe(Effect.orDie))?.keepID
+  if (!Schema.is(SessionMessage.ID)(keepID)) return compaction.seq
+  const kept = yield* db
+    .select({ seq: SessionMessageTable.seq })
+    .from(SessionMessageTable)
+    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
+    .get()
+    .pipe(Effect.orDie)
+  return kept?.seq ?? compaction.seq
+})
+
 /**
  * The unfinished assistant messages `load(db, sessionID, "latest")` would return, read without the rest of the
  * transcript. Only these can hold a tool call that is still streaming or running.
