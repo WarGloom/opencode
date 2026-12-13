@@ -1361,7 +1361,9 @@ describe("queued image retry safety", () => {
       Layer.provide(Layer.mergeAll(providers, models, integrations, noIdentities, npm, aisdk)),
     )
     return Generate.layer.pipe(
-      Layer.provide(Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http))),
+      Layer.provide(
+        Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http), ProviderConcurrency.layer),
+      ),
     )
   }
 
@@ -1498,7 +1500,9 @@ describe("queued transcription retry safety", () => {
           Layer.provide(Layer.mergeAll(providers, models, integrations, noIdentities, npm, aisdk)),
         )
     return Generate.layer.pipe(
-      Layer.provide(Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http))),
+      Layer.provide(
+        Layer.mergeAll(App.layer(), resolver, AI.layer.pipe(Layer.provide(http)), models, aiHttp(http), ProviderConcurrency.layer),
+      ),
     )
   }
   const audio = { data: Buffer.from(WAV).toString("base64"), mime: "audio/wav" }
