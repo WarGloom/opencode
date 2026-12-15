@@ -290,6 +290,7 @@ export function fromPromise(plugin: Plugin) {
               set decision(value) { event.decision = value },
             }
           },
+          "experimental.step": (event) => event,
           "experimental.compaction.continue": (event) => event,
           "experimental.idle": (event) => ({ ...event, admit: (input) => run(event.admit(input)) }),
           "experimental.retry.connection": (event) => ({ ...event, switch: (input) => run(event.switch(input)) }),
