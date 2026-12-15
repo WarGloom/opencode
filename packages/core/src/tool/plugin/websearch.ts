@@ -14,11 +14,20 @@ export const name = "websearch"
 export const NO_RESULTS = "No search results found. Please try a different query."
 const providerSelectionLock = Semaphore.makeUnsafe(1)
 const httpErrors = new Map([
-  [429, "Web search rate limited (HTTP 429)"],
-  [401, "Web search authentication failed (HTTP 401)"],
+  [402, "Payment required. Payment, plan, or quota may be involved; do not retry unchanged."],
+  [403, "Access forbidden; do not retry without permission."],
+  [429, "Rate limited; honor Retry-After if available, otherwise back off."],
 ])
 const hostedPaymentRequired =
   "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider."
+
+function httpErrorMessage(status: number, provider: WebSearch.ID) {
+  if (status === 402 && provider === "opencode") return hostedPaymentRequired
+  const detail = httpErrors.get(status)
+  if (detail) return `Web search provider ${provider} returned HTTP ${status}. ${detail}`
+  if (status === 401) return "Web search authentication failed (HTTP 401)"
+  return `Web search request failed (HTTP ${status})`
+}
 
 export const description = `Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.
 
@@ -183,9 +192,7 @@ export const Plugin = {
                     ? `Web search failed: ${error.cause.message}`
                     : status === undefined
                       ? fallback
-                      : status === 402 && error.providerID === "opencode"
-                        ? hostedPaymentRequired
-                        : (httpErrors.get(status) ?? `Web search request failed (HTTP ${status})`),
+                      : httpErrorMessage(status, error.providerID),
                   error,
                   metadata: { provider: error.providerID },
                 })
