@@ -485,6 +485,7 @@ describe("WebSearchTool registration", () => {
             status: 402,
             message:
               "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider.",
+          },
           { provider: "opencode", status: 401, message: "Web search authentication failed (HTTP 401)" },
           { provider: "opencode", status: 429, message: /opencode.*HTTP 429.*rate.limit.*Retry-After.*otherwise back off/i },
         ],
