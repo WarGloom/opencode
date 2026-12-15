@@ -262,14 +262,74 @@ describe("execute timeout and background", () => {
         const result = yield* run({ code, background: true }).pipe(Effect.provideService(CodeModeJob.Current, h.run))
         expect(result.metadata?.jobID).toBeUndefined()
         expect(result).toEqual(foreground)
+        expect(result.content?.[0]).toMatchObject({ type: "text", text: expect.stringMatching(/^Code Mode failed \[/) })
       }
       const invalid = { code: "return 1", timeout: -1, background: true }
       const foregroundError = yield* run(invalid)
       const bgError = yield* run(invalid).pipe(Effect.provideService(CodeModeJob.Current, h.run))
-      expect(foregroundError.status).toBe("error")
+      expect(foregroundError).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("Code did not run.") },
+      })
       expect(bgError).toEqual(foregroundError)
       expect(yield* h.jobs.pendingBackground).toEqual([])
       expect(h.notices).toEqual([])
+    }),
+  )
+
+  it.effect("rejects extra outer execute keys before running code or starting a background job", () =>
+    Effect.gen(function* () {
+      const h = yield* harness
+      const tools = yield* Tool.Service
+      for (const full of [false, true]) {
+        const result = yield* executeTool(
+          tools,
+          {
+            ...context("ses_bg_extras"),
+            call: {
+              type: "tool-call",
+              id: "call-execute",
+              name: "execute",
+              input: {
+                code: 'throw new Error("script ran")',
+                ...(full ? { background: true } : {}),
+                " ": "own pull request",
+              },
+            },
+          },
+          { mode: { full, agents: false } },
+        ).pipe(Effect.provideService(CodeModeJob.Current, h.run))
+        expect(result.status).toBe("error")
+        expect(result.error?.message).toContain("Code did not run.")
+        expect(result.error?.message).toEndWith(`Use only these keys: ${full ? "code, timeout, background" : "code"}.`)
+        expect(result.error?.message).not.toContain("own pull request")
+      }
+      expect(yield* h.jobs.pendingBackground).toEqual([])
+      expect(h.notices).toEqual([])
+    }),
+  )
+
+  it.effect("a background runtime failure delivers the Code Mode failure diagnostic", () =>
+    Effect.gen(function* () {
+      const h = yield* harness
+      const tools = yield* Tool.Service
+      const result = yield* executeTool(
+        tools,
+        {
+          ...context("ses_bg_runtime"),
+          call: {
+            type: "tool-call",
+            id: "call-execute",
+            name: "execute",
+            input: { code: 'throw new Error("background script failed")', background: true },
+          },
+        },
+        { mode: { full: true, agents: false } },
+      ).pipe(Effect.provideService(CodeModeJob.Current, h.run))
+      yield* Deferred.await(h.notified)
+      expect(h.notices[0]?.metadata).toMatchObject({ jobID: result.metadata?.jobID, state: "error" })
+      expect(h.notices[0]?.text).toContain("Code Mode failed [ExecutionFailure]")
+      expect(h.notices[0]?.text).toContain("background script failed")
     }),
   )
 
