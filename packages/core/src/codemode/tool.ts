@@ -13,7 +13,6 @@ import type {
   Result,
 } from "@opencode/schema/tool"
 import { Identifier } from "@opencode/schema/identifier"
-import { TextBoundary } from "@opencode/util/text-boundary"
 import {
   CallID,
   durable as durableExecute,
@@ -1521,10 +1520,12 @@ function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>
   const output = result.ok
     ? formatValue(result.value)
     : [
+        `Code Mode failed [${result.error.kind}]`,
+        ...(result.error.kind === "ParseError" && calls.length === 0 ? ["No nested tools ran."] : []),
         result.error.message,
         ...(result.error.suggestions ?? []).filter((hint) => !result.error.message.includes(hint)),
-        ...(result.error.kind === "ToolFailure" ? failedCall(calls) : []),
-        ...ranCalls(calls),
+        ...summarizeCalls(calls, "failed"),
+        ...summarizeCalls(calls, "ran"),
       ]
         .join("\n")
         .trim()
@@ -1538,38 +1539,28 @@ function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>
   return [value, warnings, logs].filter((part) => part !== undefined && part !== "").join("\n\n")
 }
 
-// Which call failed, only when one of several calls failed: the row is then the one that stopped the script, and a
-// single call needs no pointing out.
-function failedCall(calls: ReadonlyArray<ExecuteCall>) {
-  const failed = calls.filter((call) => call.status === "error")
-  if (failed.length !== 1 || calls.length < 2) return []
-  return ["", `Failed call: ${callLine(failed[0], 300)}`]
-}
-
-const RAN_CALLS_SHOWN = 10
+const CALLS_SHOWN = 10
 
 // What already ran, whatever stopped the script, since a failed script's earlier calls aren't undone and rerunning it
 // would repeat them. The latest calls are closest to the failure, so those are the ones listed.
-function ranCalls(calls: ReadonlyArray<ExecuteCall>) {
-  const ran = calls.filter((call) => call.status === "completed" || call.status === "interrupted")
-  if (ran.length === 0) return []
+function summarizeCalls(calls: ReadonlyArray<ExecuteCall>, group: "failed" | "ran") {
+  const rows = calls.flatMap((call, index) => {
+    const label = calls.length === 1 ? call.tool : `#${index + 1} ${call.tool}`
+    if (group === "failed") return call.status === "error" ? [`Failed call: ${label}`] : []
+    if (call.status === "completed") return [`- ${label}`]
+    if (call.status === "interrupted") return [`- ${label} (interrupted; it may have partly run)`]
+    return []
+  })
+  if (rows.length === 0) return []
+  const omitted = rows.length - CALLS_SHOWN
   return [
     "",
-    "Tool calls that already ran; a failed script doesn't undo them:",
-    ...(ran.length > RAN_CALLS_SHOWN ? [`- … ${ran.length - RAN_CALLS_SHOWN} earlier calls`] : []),
-    ...ran
-      .slice(-RAN_CALLS_SHOWN)
-      .map(
-        (call) =>
-          `- ${callLine(call, 150)}${call.status === "interrupted" ? " (interrupted; it may have partly run)" : ""}`,
-      ),
+    ...(group === "ran" ? ["Tool calls that already ran; a failed script doesn't undo them:"] : []),
+    ...(omitted > 0 ? [`- … ${omitted} earlier ${group === "failed" ? "failed calls" : "calls"}`] : []),
+    ...rows.slice(-CALLS_SHOWN),
   ]
 }
 
-function callLine(call: ExecuteCall, limit: number) {
-  const input = JSON.stringify(call.input ?? {})
-  return `${call.tool}(${input.length > limit ? `${TextBoundary.head(input, limit)}…` : input})`
-}
 // Compact JSON: indentation adds tokens on every later step without helping the model. Clients pretty-print it.
 function formatValue(value: CodeMode.DataValue) {
   if (typeof value === "string") return value

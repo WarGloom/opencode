@@ -220,7 +220,7 @@ describe("CodeMode", () => {
       expect(
         yield* run(["// @input: script <<'EOF'", "cat <<EOF", "hi", "EOF", "echo done", "EOF", "return 1"].join("\n")),
       ).toBe(
-        "SyntaxError: Unexpected identifier 'done'. Code must be plain JavaScript written as a program body. Line 6 equals the tag of the input block opened at line 1; if the block ended early before line 6, pick a tag the text doesn't contain.\n    at <program>:5:6\n\n  4 | \n> 5 | echo done\n    |      ^",
+        "Code Mode failed [ParseError]\nNo nested tools ran.\nSyntaxError: Unexpected identifier 'done'. Code must be plain JavaScript written as a program body. Line 6 equals the tag of the input block opened at line 1; if the block ended early before line 6, pick a tag the text doesn't contain.\n    at <program>:5:6\n\n  4 | \n> 5 | echo done\n    |      ^",
       )
       expect(
         yield* run(["// @input: x <<'EOF'", "1", "EOF", "const t = `", "EOF", "`", "const y = ;"].join("\n")),
@@ -237,18 +237,22 @@ describe("CodeMode", () => {
       // After program code, an opener without a closing line is a plain comment.
       expect(yield* run(["const x = 1", "// @input: note <<'EOF'", "return x"].join("\n"))).toBe("1")
       expect(yield* run(["// @input: note <<'EOF'", "a"].join("\n"))).toBe(
-        'SyntaxError: input block "note" has no closing EOF line\n    at <program>:1:1',
+        'Code Mode failed [ParseError]\nNo nested tools ran.\nSyntaxError: input block "note" has no closing EOF line\n    at <program>:1:1',
       )
       expect(
         yield* run(["// @input: a <<'X'", "1", "X", "// @input: a <<'Y'", "2", "Y", "return inputs.a"].join("\n")),
-      ).toBe('SyntaxError: duplicate input block name "a"\n    at <program>:4:1')
+      ).toBe(
+        'Code Mode failed [ParseError]\nNo nested tools ran.\nSyntaxError: duplicate input block name "a"\n    at <program>:4:1',
+      )
       expect(yield* run("const inputs = 2\nreturn inputs")).toBe("2")
       expect(yield* run(["// @input: __proto__ <<'X'", "p", "X", "return inputs.__proto__"].join("\n"))).toBe("p")
       expect(
         yield* run(
           ["// @input: __proto__ <<'X'", "1", "X", "// @input: __proto__ <<'Y'", "2", "Y", "return 1"].join("\n"),
         ),
-      ).toBe('SyntaxError: duplicate input block name "__proto__"\n    at <program>:4:1')
+      ).toBe(
+        'Code Mode failed [ParseError]\nNo nested tools ran.\nSyntaxError: duplicate input block name "__proto__"\n    at <program>:4:1',
+      )
     }).pipe(Effect.scoped, Effect.provide(fullToolNode)),
   )
 })
