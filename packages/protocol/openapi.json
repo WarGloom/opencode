@@ -29504,7 +29504,7 @@
           },
           "origin": {
             "type": "string",
-            "enum": ["subagent-report"]
+            "enum": ["subagent-report", "codemode"]
           }
         },
         "required": ["text"],
