@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Context, Effect, Layer } from "effect"
-import type { HttpClientError } from "effect/http"
+import { HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Flag } from "@opencode/core/flag"
@@ -427,10 +427,10 @@ describe("WebSearchTool registration", () => {
               call: { type: "tool-call", id: `call-${query}`, name: "websearch", input: { query } },
             })
             .pipe(Effect.flip)
-          expect(toSessionError(error)).toEqual({
-            type: "tool.execution",
-            message: "Web search rate limited (HTTP 429)",
-          })
+          const sessionError = toSessionError(error)
+          expect(sessionError.type).toBe("tool.execution")
+          expect(sessionError.message).toContain("HTTP 429")
+          expect(sessionError.message).toContain(String(error.metadata?.provider))
           expect(error.metadata).toMatchObject({ provider: expect.stringMatching(/^(exa|parallel)$/) })
         }),
       )
@@ -515,23 +515,39 @@ describe("WebSearchTool registration", () => {
 
       yield* Effect.forEach(
         [
-          { provider: "exa", status: 402, message: "Web search request failed (HTTP 402)" },
+          { provider: "exa", status: 402, message: /exa.*HTTP 402.*payment required.*payment.*plan.*quota.*do not retry unchanged/i },
+          { provider: "exa", status: 403, message: /exa.*HTTP 403.*forbidden.*do not retry without permission/i },
+          { provider: "exa", status: 429, message: /exa.*HTTP 429.*rate.limit.*Retry-After.*otherwise back off/i },
+          { provider: "exa", status: 401, message: "Web search authentication failed (HTTP 401)" },
+          { provider: "exa", status: 500, message: "Web search request failed (HTTP 500)" },
           {
             provider: "opencode",
             status: 402,
             message:
               "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider.",
-          },
-          { provider: "exa", status: 403, message: "Web search request failed (HTTP 403)" },
-          { provider: "exa", status: 429, message: "Web search rate limited (HTTP 429)" },
-          { provider: "exa", status: 401, message: "Web search authentication failed (HTTP 401)" },
           { provider: "opencode", status: 401, message: "Web search authentication failed (HTTP 401)" },
-          { provider: "opencode", status: 429, message: "Web search rate limited (HTTP 429)" },
+          { provider: "opencode", status: 429, message: /opencode.*HTTP 429.*rate.limit.*Retry-After.*otherwise back off/i },
         ],
         ({ provider, status, message }, index) =>
           Effect.gen(function* () {
             yield* fixture.websearch.select(WebSearch.ID.make(provider))
-            fixture.error = TestWebSearch.httpError(status, undefined, "https://mcp.exa.ai/mcp?exaApiKey=secret")
+            fixture.error = TestWebSearch.httpError(
+              status,
+              "private-header-marker",
+              "https://mcp.exa.ai/mcp?exaApiKey=secret",
+            )
+            if (status === 402) {
+              const request = HttpClientRequest.post("https://mcp.exa.ai/mcp?exaApiKey=secret")
+              fixture.error = new HttpClientError.HttpClientError({
+                reason: new HttpClientError.StatusCodeError({
+                  request,
+                  response: HttpClientResponse.fromWeb(
+                    request,
+                    new Response("private-body-marker", { status, headers: { "x-private": "private-header-marker" } }),
+                  ),
+                }),
+              })
+            }
             const progress: Tool.Metadata[] = []
             const error = yield* tools
               .execute({
@@ -541,15 +557,20 @@ describe("WebSearchTool registration", () => {
                   type: "tool-call",
                   id: `call-http-${index}`,
                   name: "websearch",
-                  input: { query: "effect" },
+                  input: { query: "private-query-marker" },
                 },
                 progress: (metadata) => Effect.sync(() => progress.push(metadata)),
               })
               .pipe(Effect.flip)
 
             const sessionError = toSessionError(error)
-            expect(sessionError).toEqual({ type: "tool.execution", message })
+            expect(sessionError.type).toBe("tool.execution")
+            if (typeof message === "string") expect(sessionError.message).toBe(message)
+            else expect(sessionError.message).toMatch(message)
             expect(sessionError.message).not.toContain("secret")
+            expect(sessionError.message).not.toContain("private-query-marker")
+            expect(sessionError.message).not.toContain("private-body-marker")
+            expect(sessionError.message).not.toContain("private-header-marker")
             expect(error.metadata).toEqual({ provider })
             expect(progress).toEqual([{ provider }])
           }),
