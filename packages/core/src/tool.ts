@@ -734,6 +734,15 @@ const layer = Layer.effect(
                 // A planned handoff saves every running script and blocks new ones. Refuse this on the call, before a
                 // background receipt could start a job its script would never get to run.
                 if (mode.full && handoff.active()) return yield* new Tool.Error({ message: ServerHandoff.REFUSED })
+                const call: (CodeMode.Input & CodeModeJob.Options) | undefined = found
+                  ? undefined
+                  : Option.getOrUndefined(
+                      Schema.decodeUnknownOption(codemode.tool.input, { onExcessProperty: "error" })(event.input),
+                    )
+                if (!found && call === undefined)
+                  return yield* new Tool.Error({
+                    message: `Invalid arguments for execute. Code did not run. Supply code as a string. Use only these keys: ${Object.keys(codemode.tool.input.fields).join(", ")}.`,
+                  })
                 // Like an execute program, it moves to the background when it runs long.
                 let advertised: Set<string> | undefined
                 const directOffers =
@@ -766,12 +775,10 @@ const layer = Layer.effect(
                       ? { background: true }
                       : undefined,
                   )
-                // Decoded as the tool will and prepared before a job starts, so bad code fails on this call.
-                const call: Option.Option<CodeMode.Input & CodeModeJob.Options> = Schema.decodeUnknownOption(
-                  codemode.tool.input,
-                )(event.input)
-                if (Option.isNone(call) || !CodeModeTool.prepare(call.value.code).ok) return yield* run(context)
-                return yield* background(context, run, mode.full ? call.value : undefined)
+                if (call === undefined) return yield* background(context, run)
+                // Prepare before a job starts, so bad code fails on this call.
+                if (!CodeModeTool.prepare(call.code).ok) return yield* run(context)
+                return yield* background(context, run, mode.full ? call : undefined)
               }
               const tool = direct.get(name)
               if (tool) return yield* executeTool(tool, name, event.input, context, reachable)
