@@ -3667,7 +3667,7 @@ declare module "opencode:plugin" {
     text: string
     description?: string
     metadata?: Record<string, unknown>
-    origin?: "subagent-report"
+    origin?: "subagent-report" | "codemode"
   }
 
   export type SessionInboxUser = {
