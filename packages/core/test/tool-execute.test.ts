@@ -85,12 +85,12 @@ test("execute takes raw code as freeform text, and Code Mode calls freeform tool
     codeMode.execute({ code: 'await tools.send("first"); await tools.echo({ text: "" })' }, context),
   )
   expect(failed.output.output).toEndWith(
-    'Failed call: echo({"text":""})\n\nThe following tool calls already ran before the script failed:\n- send({"text":"first"})',
+    "Failed call: #2 echo\n\nThe following tool calls already ran before the script failed:\n- #1 send",
   )
 
   const thrown = await Effect.runPromise(codeMode.execute({ code: 'await tools.send("first"); null.x' }, context))
   expect(thrown.output.output).toEndWith(
-    'The following tool calls already ran before the script failed:\n- send({"text":"first"})',
+    "The following tool calls already ran before the script failed:\n- send",
   )
 })
 
@@ -195,6 +195,69 @@ it.effect("binds sessionID alongside input blocks and on subsequent REPL calls",
     expect((yield* tool.execute({ code }, context)).output.output).toBe(context.sessionID)
     expect((yield* tool.execute({ code: "note + sessionID" }, context)).output.output).toBe(`hello${context.sessionID}`)
   }).pipe(Effect.scoped),
+)
+
+it.effect(
+  "distinguishes REPL parse errors, runtime syntax errors and single nested tool failures in model content",
+  () =>
+    Effect.gen(function* () {
+      const repl = yield* CodeModeRepl.make
+      const name = "lookup"
+      const tool = CodeModeTool.create({
+        inventory: {
+          tools: new Map([
+            [
+              name,
+              {
+                name,
+                description: "Lookup",
+                input: Schema.Struct({ query: Schema.String }),
+                execute: () => Effect.fail(new Tool.Error({ message: "Lookup request failed (HTTP 402)" })),
+              },
+            ],
+          ]),
+        },
+        mode: { full: true, agents: false, repl: true },
+        executeTool: (_, tool, input, context) => execute(tool, input, context),
+        permission: allowAll,
+        repl,
+      })
+      const parse = yield* tool.execute({ code: 'await tools.lookup({ query: "unterminated' }, context)
+      expect(parse.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringMatching(/^Code Mode failed \[ParseError\]/),
+      })
+      expect(parse.output.output).toContain("at <program>:")
+      expect(parse.output.output).toContain("No nested tools ran.")
+      expect(parse.output.toolCalls).toEqual([])
+
+      const runtime = yield* tool.execute({ code: 'JSON.parse("invalid")' }, context)
+      expect(runtime.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringMatching(/^Code Mode failed \[ExecutionFailure\]/),
+      })
+      expect(runtime.output.output).not.toContain("No nested tools ran.")
+
+      const nested = yield* tool.execute({ code: 'await tools.lookup({ query: "private argument" })' }, context)
+      expect(nested.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringMatching(/^Code Mode failed \[ToolFailure\]/),
+      })
+      expect(nested.output.output).toContain("Lookup request failed (HTTP 402)")
+      expect(nested.output.output).toContain("Failed call: lookup")
+      expect(nested.output.output).not.toContain("private argument")
+
+      const repeated = yield* tool.execute(
+        {
+          code: 'for (let i = 0; i < 12; i++) { try { await tools.lookup({ query: "private argument" }) } catch {} } throw new Error("Stop")',
+        },
+        context,
+      )
+      expect(repeated.output.output).toContain("2 earlier failed calls")
+      expect(repeated.output.output.split("\n").filter((line) => line.startsWith("Failed call:"))).toEqual(
+        Array.from({ length: 10 }, (_, index) => `Failed call: #${index + 3} lookup`),
+      )
+    }).pipe(Effect.scoped),
 )
 
 test("canonical execution distinguishes declared, model-only, and raw schema outputs", async () => {
@@ -1386,7 +1449,8 @@ it.effect("execute marks interrupted sibling calls as interrupted, not error", (
       { tool: "fail", status: "error", input: { path: "missing.ts" } },
       { tool: "slow", status: "interrupted", input: { name: "b" } },
     ])
-    expect(batch.output.output).toContain('Failed call: fail({"path":"missing.ts"})')
-    expect(batch.output.output).toContain('- slow({"name":"a"}) (interrupted; it may have partly run)')
+    expect(batch.output.output).toEndWith(
+      "Failed call: #2 fail\n\nTool calls that already ran; a failed script doesn't undo them:\n- #1 slow (interrupted; it may have partly run)\n- #3 slow (interrupted; it may have partly run)",
+    )
   }),
 )
