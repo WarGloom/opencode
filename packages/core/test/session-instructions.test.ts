@@ -834,6 +834,75 @@ describe("SessionInstructions", () => {
     }),
   )
 
+  it.live("shares identical retained bodies after compaction without changing path order or eligibility", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const session = yield* Session.Service
+      const registry = yield* Tool.Service
+      const sessionID = (yield* session.create({ location: Location.Ref.make({ directory: location.directory }) })).id
+      const shared = "shared-worktree-rule"
+      const distinct = "distinct-worktree-rule"
+      const paths = []
+      for (const [dir, body] of [
+        ["first", shared],
+        ["middle", distinct],
+        ["last", shared],
+      ] as const) {
+        const file = path.resolve(location.directory, dir, "AGENTS.md")
+        paths.push(file)
+        yield* mkdir(path.dirname(file))
+        yield* writeAgents(file, body)
+        yield* executeTool(registry, readCall(sessionID, dir, file))
+      }
+      yield* prepared(sessionID)
+      yield* compact(sessionID)
+      const instructions = yield* SessionInstructions.Service
+      const { db } = yield* Database.Service
+      const key = Instructions.Key.make("core/session-instructions")
+      const labels = (text: string) => [...text.matchAll(/^Instructions from: (.+)$/gm)].map((match) => match[1])
+
+      const baseline = (yield* prepared(sessionID)).request.system.map((part) => part.text).join("\n")
+      expect(labels(baseline)).toEqual(paths)
+      expect(baseline.split(shared)).toHaveLength(2)
+      expect(baseline.split(distinct)).toHaveLength(2)
+      expect(baseline.split(`Instructions from: ${paths[2]}`)[1]).toContain(paths[0])
+
+      // Request assembly renders this stored baseline; a deny on the first copy moves the body to the next one.
+      const deniedSources = yield* instructions.source({
+        sessionID,
+        policy: Permission.Policy.fromRules([{ action: "read", resource: "first/AGENTS.md", effect: "deny" }]),
+      })
+      const denied = Instructions.join(yield* InstructionState.initial(db, sessionID, deniedSources))
+      expect(denied).not.toContain(paths[0])
+      expect(denied.split(shared)).toHaveLength(2)
+      expect(denied.split(`Instructions from: ${paths[2]}`)[1]).toContain(shared)
+
+      const edited = "edited-first-rule"
+      yield* writeAgents(paths[0], edited)
+      const updated = (yield* prepared(sessionID)).request
+      const unchanged = updated.system.map((part) => part.text).join("\n")
+      expect(labels(unchanged)).toEqual(paths)
+      expect(unchanged.split(shared)).toHaveLength(2)
+      expect(unchanged).not.toContain(edited)
+      const notices = updated.messages.map((message) => JSON.stringify(message)).filter((text) => text.includes(edited))
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toContain(paths[0])
+      expect(notices[0]).not.toContain(paths[2])
+      expect(yield* InstructionState.currentValue(db, sessionID, key)).toEqual([
+        { path: paths[0], content: edited },
+        { path: paths[1], content: distinct },
+        { path: paths[2], content: shared },
+      ])
+
+      yield* compact(sessionID)
+      const rebuilt = (yield* prepared(sessionID)).request.system.map((part) => part.text).join("\n")
+      expect(labels(rebuilt)).toEqual(paths)
+      for (const body of [edited, distinct, shared]) expect(rebuilt.split(body)).toHaveLength(2)
+      expect(rebuilt.split(`Instructions from: ${paths[2]}`)[1]).toContain(shared)
+      expect(rebuilt.split(`Instructions from: ${paths[2]}`)[1]).not.toContain(paths[0])
+    }),
+  )
+
   it.live("recovers proven legacy discoveries on the first request after a completed compaction", () =>
     Effect.gen(function* () {
       const location = yield* Location.Service
