@@ -409,10 +409,23 @@ function describePath(root: string, filepath: string, rules: PlatformPath) {
     : filepath
 }
 
-const render = (files: ReadonlyArray<InstructionDiscovery.File>) =>
-  files.length === 0
-    ? "No session instruction files are retained."
-    : files.map((file) => `Instructions from: ${file.path}\n${file.content}`).join("\n\n")
+const render = (files: ReadonlyArray<InstructionDiscovery.File>) => {
+  if (files.length === 0) return "No session instruction files are retained."
+  const firstPath = new Map<string, string>()
+  return files
+    .map((file) => {
+      const prior = firstPath.get(file.content)
+      if (prior !== undefined)
+        return [
+          `Instructions from: ${file.path}`,
+          `The text of this file is identical to the text shown above for ${prior} in this list. Apply that text here, at this file's position.`,
+          "A later update applies only to the file it names; a file without its own update keeps this text.",
+        ].join("\n")
+      firstPath.set(file.content, file.path)
+      return `Instructions from: ${file.path}\n${file.content}`
+    })
+    .join("\n\n")
+}
 
 function changed(
   previous: ReadonlyArray<InstructionDiscovery.File>,
