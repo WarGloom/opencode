@@ -22,11 +22,11 @@ const PERSISTENT_REMINDER = "openai.persistent-reminder"
 // OpenAI's turn budget for gpt-6.3-astra, minus its pointer to a clock tool opencode doesn't have.
 const PERSISTENT_BUDGET = `# Instructions
 
-Be extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.
+Use the available 24-hour window to complete and verify the requested work. Finish when the acceptance criteria are met or further progress requires user input.
 
 Before ending your turn, ask yourself what you would do next if the user simply replied “keep going.” If that would meaningfully improve, complete, or verify the requested result and is within scope, do it now and reassess.
 
-You will be given a deadline to complete your task. Make sure to be as thorough as possible within that time budget.`
+The deadline below is a time limit, not a minimum duration. Respect narrower user limits, pauses, and stops.`
 const PERSISTENT_BUDGET_MS = 86_400_000
 const PERSISTENT_RENEWAL_MS = 43_200_000
 const PERSISTENT_CLOCK_MS = 1_000
