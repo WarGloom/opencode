@@ -2,10 +2,13 @@ import { describe, expect, test } from "bun:test"
 import Notifications from "../../../../src/feature-plugins/system/notifications"
 import type { OpenCodeEvent, PermissionAsked } from "@opencode/client"
 import type { AttentionNotifyOptions, Context, Route, ToastOptions } from "@opencode/plugin/tui/context"
+import { EventEmitter } from "node:events"
 
 type Session = { id: string; title: string; parentID?: string }
+type Model = Extract<OpenCodeEvent, { type: "session.step.started" }>["data"]["model"]
+const astra = { providerID: "openai", id: "gpt-6.3-astra" } satisfies Model
 
-async function setup(route: Route = { type: "session", sessionID: "session" }) {
+async function setup(route: Route = { type: "session", sessionID: "session" }, selected: Model = astra) {
   const notifications: AttentionNotifyOptions[] = []
   const toasts: ToastOptions[] = []
   const handlers = new Map<OpenCodeEvent["type"], ((event: OpenCodeEvent) => void)[]>()
@@ -23,10 +26,13 @@ async function setup(route: Route = { type: "session", sessionID: "session" }) {
     timeout: session("timeout", "Timeout session"),
   }
   const running = new Set<string>()
+  const renderer = new EventEmitter()
 
   await Notifications.setup({
+    renderer,
     ui: {
       router: { current: () => route },
+      model: { current: () => ({ providerID: selected.providerID, modelID: selected.id, variant: selected.variant }) },
       toast: { show: (toast: ToastOptions) => toasts.push(toast) },
     },
     attention: {
@@ -53,18 +59,25 @@ async function setup(route: Route = { type: "session", sessionID: "session" }) {
       },
       session: {
         get: (sessionID: string) => sessions[sessionID],
-        family: () => Object.keys(sessions),
+        family: () => ["session", "subagent", "second", "nested"],
         status: (sessionID: string) => (running.has(sessionID) ? "running" : "idle"),
       },
+      job: { list: () => [] },
     },
   } as unknown as Context)
 
+  const emit = (event: OpenCodeEvent) => {
+    for (const handler of handlers.get(event.type) ?? []) handler(event)
+  }
+  let seq = 0
   return {
     notifications,
     toasts,
     running,
-    emit(event: OpenCodeEvent) {
-      for (const handler of handlers.get(event.type) ?? []) handler(event)
+    renderer,
+    emit,
+    publish(event: Extract<OpenCodeEvent, { durable: { version: 1 } }>) {
+      emit({ ...event, durable: { ...event.durable, seq: ++seq } })
     },
   }
 }
@@ -93,7 +106,10 @@ function durable(sessionID: string): { aggregateID: string; seq: number; version
   return { aggregateID: sessionID, seq: 0, version: 1 }
 }
 
-function executionStarted(id: string, sessionID = "session"): OpenCodeEvent {
+function executionStarted(
+  id: string,
+  sessionID = "session",
+): Extract<OpenCodeEvent, { type: "session.execution.started" }> {
   return {
     id,
     created: 0,
@@ -103,7 +119,10 @@ function executionStarted(id: string, sessionID = "session"): OpenCodeEvent {
   }
 }
 
-function executionSucceeded(id: string, sessionID = "session"): OpenCodeEvent {
+function executionSucceeded(
+  id: string,
+  sessionID = "session",
+): Extract<OpenCodeEvent, { type: "session.execution.succeeded" }> {
   return {
     id,
     created: 0,
@@ -113,7 +132,10 @@ function executionSucceeded(id: string, sessionID = "session"): OpenCodeEvent {
   }
 }
 
-function executionFailed(id: string, sessionID = "session"): OpenCodeEvent {
+function executionFailed(
+  id: string,
+  sessionID = "session",
+): Extract<OpenCodeEvent, { type: "session.execution.failed" }> {
   return {
     id,
     created: 0,
@@ -124,6 +146,37 @@ function executionFailed(id: string, sessionID = "session"): OpenCodeEvent {
       error: { type: "unknown", message: "boom" },
     },
   }
+}
+
+function measuredStep(
+  harness: Awaited<ReturnType<typeof setup>>,
+  options: { readonly input?: number; readonly model?: Model; readonly sessionID?: string } = {},
+) {
+  const { input = 250_000, model = astra, sessionID = "session" } = options
+  const event = { created: 0, durable: durable(sessionID) }
+  const data = { sessionID, assistantMessageID: "assistant" }
+  harness.publish({
+    ...event,
+    id: "step-start",
+    type: "session.step.started",
+    data: { ...data, model, agent: "build", started: 0 },
+  })
+  harness.publish({
+    ...event,
+    id: "step-end",
+    type: "session.step.ended",
+    data: {
+      ...data,
+      finish: "stop",
+      cost: 0,
+      tokens: {
+        input: input ? input - 150_000 : 0,
+        output: 12_000,
+        reasoning: 1_000,
+        cache: { read: input ? 120_000 : 0, write: input ? 30_000 : 0 },
+      },
+    },
+  })
 }
 
 const formNotification: AttentionNotifyOptions = {
@@ -151,6 +204,120 @@ const permissionNotification: AttentionNotifyOptions = {
 }
 
 describe("internal notifications TUI plugin", () => {
+  test.each([
+    { input: 249_999, count: 0 },
+    { input: 250_000, count: 1 },
+  ])(
+    "suggests compaction only at successful idle with at least 250k measured input ($input)",
+    async ({ input, count }) => {
+      const harness = await setup()
+      harness.publish(executionStarted("started"))
+      measuredStep(harness, { input })
+      expect(harness.toasts).toHaveLength(0)
+      harness.publish(executionSucceeded("succeeded"))
+      expect(harness.toasts).toHaveLength(count)
+      if (count) expect(harness.toasts[0]).toMatchObject({ sessionID: "session", variant: "info" })
+    },
+  )
+
+  test.each([
+    { boundary: "session.compaction.ended", count: 2 },
+    { boundary: "session.revert.committed", count: 1 },
+  ] as const)(
+    "keeps one reminder across turns and expects $count after $boundary",
+    async ({ boundary, count }) => {
+      const harness = await setup()
+      for (const turn of ["first", "second"]) {
+        harness.publish(executionStarted(turn))
+        measuredStep(harness, { input: 300_000 })
+        harness.publish(executionSucceeded(`${turn}-done`))
+      }
+      expect(harness.toasts).toHaveLength(1)
+
+      const event = { id: "boundary", created: 0, durable: durable("session") }
+      harness.publish(
+        boundary === "session.compaction.ended"
+          ? {
+              ...event,
+              type: boundary,
+              data: { sessionID: "session", reason: "manual", text: "Summary", model: astra },
+            }
+          : { ...event, type: boundary, data: { sessionID: "session", to: "earlier-message" } },
+      )
+      harness.publish(executionStarted("after-boundary"))
+      harness.publish(executionSucceeded("no-new-measurement"))
+      expect(harness.toasts).toHaveLength(1)
+      harness.publish(executionStarted("new-measurement"))
+      measuredStep(harness)
+      harness.publish(executionSucceeded("new-measurement-done"))
+      expect(harness.toasts).toHaveLength(count)
+    },
+  )
+
+  test.each([
+    { name: "fast Astra", model: { ...astra, id: "gpt-6.3-astra-fast" } },
+    { name: "healthcare Astra", model: { ...astra, id: "gpt-6.3-astra-healthcare" } },
+    { name: "another provider", model: { ...astra, providerID: "opencode" } },
+    { name: "changed selection", selected: { ...astra, id: "gpt-6.3-sol" } },
+    { name: "changed variant", selected: { ...astra, variant: "persistent" } },
+    { name: "another visible tab", route: { type: "session", sessionID: "other" } },
+    { name: "a subagent", sessionID: "subagent" },
+    { name: "a running descendant", running: "nested" },
+    { name: "an unfocused terminal", blurred: true },
+    { name: "an unattached execution", observedStart: false },
+  ] satisfies readonly {
+    readonly name: string
+    readonly model?: Model
+    readonly selected?: Model
+    readonly route?: Route
+    readonly sessionID?: string
+    readonly running?: string
+    readonly blurred?: boolean
+    readonly observedStart?: boolean
+  }[])(
+    "does not suggest compaction for $name",
+    async ({ model, selected, route, sessionID = "session", running, blurred, observedStart }) => {
+      const harness = await setup(route ?? { type: "session", sessionID }, selected ?? model)
+      if (running) harness.running.add(running)
+      if (blurred) harness.renderer.emit("blur")
+      if (observedStart !== false) harness.publish(executionStarted("started", sessionID))
+      measuredStep(harness, { model, sessionID })
+      harness.publish(executionSucceeded("succeeded", sessionID))
+      expect(harness.toasts).toEqual([])
+    },
+  )
+
+  test("discards earlier usage when the last step has no measured input", async () => {
+    const harness = await setup()
+    harness.publish(executionStarted("started"))
+    measuredStep(harness)
+    measuredStep(harness, { input: 0 })
+    harness.publish(executionSucceeded("succeeded"))
+    expect(harness.toasts).toEqual([])
+  })
+
+  test.each(["session.execution.failed", "session.execution.interrupted"] as const)(
+    "does not carry measured usage past %s",
+    async (end) => {
+      const harness = await setup()
+      harness.publish(executionStarted("started"))
+      measuredStep(harness)
+      harness.publish(
+        end === "session.execution.failed"
+          ? executionFailed("failed")
+          : {
+              id: "interrupted",
+              created: 0,
+              type: end,
+              durable: durable("session"),
+              data: { sessionID: "session", reason: "user" },
+            },
+      )
+      harness.publish(executionSucceeded("late-success"))
+      expect(harness.toasts.filter((toast) => toast.variant === "info")).toEqual([])
+    },
+  )
+
   test("shows execution failures as session-scoped toasts without needing an assistant message", async () => {
     const harness = await setup()
     harness.emit(executionStarted("started"))
