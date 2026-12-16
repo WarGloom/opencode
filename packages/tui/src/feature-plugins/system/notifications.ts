@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { AttentionSoundName } from "@opencode/plugin/tui/context"
+import { normalizeModelVariant } from "../../model-preference"
 import { formatContextUsage } from "../../util/session"
 
 const ASTRA_SOFT_LIMIT = 250_000
@@ -137,7 +138,7 @@ export default Plugin.define({
         if (
           selected?.providerID !== step.model.providerID ||
           selected.modelID !== step.model.id ||
-          selected.variant !== step.model.variant
+          normalizeModelVariant(selected.variant) !== normalizeModelVariant(step.model.variant)
         )
           return
         if (

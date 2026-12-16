@@ -220,39 +220,44 @@ describe("internal notifications TUI plugin", () => {
     },
   )
 
+  test("suggests compaction when the server reports default and the TUI omits the variant", async () => {
+    const harness = await setup()
+    harness.publish(executionStarted("started"))
+    measuredStep(harness, { model: { ...astra, variant: "default" } })
+    harness.publish(executionSucceeded("succeeded"))
+    expect(harness.toasts).toHaveLength(1)
+  })
+
   test.each([
     { boundary: "session.compaction.ended", count: 2 },
     { boundary: "session.revert.committed", count: 1 },
-  ] as const)(
-    "keeps one reminder across turns and expects $count after $boundary",
-    async ({ boundary, count }) => {
-      const harness = await setup()
-      for (const turn of ["first", "second"]) {
-        harness.publish(executionStarted(turn))
-        measuredStep(harness, { input: 300_000 })
-        harness.publish(executionSucceeded(`${turn}-done`))
-      }
-      expect(harness.toasts).toHaveLength(1)
+  ] as const)("keeps one reminder across turns and expects $count after $boundary", async ({ boundary, count }) => {
+    const harness = await setup()
+    for (const turn of ["first", "second"]) {
+      harness.publish(executionStarted(turn))
+      measuredStep(harness, { input: 300_000 })
+      harness.publish(executionSucceeded(`${turn}-done`))
+    }
+    expect(harness.toasts).toHaveLength(1)
 
-      const event = { id: "boundary", created: 0, durable: durable("session") }
-      harness.publish(
-        boundary === "session.compaction.ended"
-          ? {
-              ...event,
-              type: boundary,
-              data: { sessionID: "session", reason: "manual", text: "Summary", model: astra },
-            }
-          : { ...event, type: boundary, data: { sessionID: "session", to: "earlier-message" } },
-      )
-      harness.publish(executionStarted("after-boundary"))
-      harness.publish(executionSucceeded("no-new-measurement"))
-      expect(harness.toasts).toHaveLength(1)
-      harness.publish(executionStarted("new-measurement"))
-      measuredStep(harness)
-      harness.publish(executionSucceeded("new-measurement-done"))
-      expect(harness.toasts).toHaveLength(count)
-    },
-  )
+    const event = { id: "boundary", created: 0, durable: durable("session") }
+    harness.publish(
+      boundary === "session.compaction.ended"
+        ? {
+            ...event,
+            type: boundary,
+            data: { sessionID: "session", reason: "manual", text: "Summary", model: astra },
+          }
+        : { ...event, type: boundary, data: { sessionID: "session", to: "earlier-message" } },
+    )
+    harness.publish(executionStarted("after-boundary"))
+    harness.publish(executionSucceeded("no-new-measurement"))
+    expect(harness.toasts).toHaveLength(1)
+    harness.publish(executionStarted("new-measurement"))
+    measuredStep(harness)
+    harness.publish(executionSucceeded("new-measurement-done"))
+    expect(harness.toasts).toHaveLength(count)
+  })
 
   test.each([
     { name: "fast Astra", model: { ...astra, id: "gpt-6.3-astra-fast" } },
