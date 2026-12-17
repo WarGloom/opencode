@@ -1041,6 +1041,71 @@ describe("SubagentReport joined settlement", () => {
     }),
   )
 
+  it.effect("filters a pre-interruption steer after a real wake and interrupt", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const inbox = yield* SessionInbox.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_pending_interruption_parent")
+      const child = sessionID("ses_pending_interruption_child")
+      const nested = sessionID("ses_pending_interruption_nested")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore" })
+      yield* seedSessions(database, [nested], { parent_id: child, agent: "explore" })
+
+      yield* jobs.start({
+        id: nested,
+        type: "subagent",
+        background: true,
+        recovery: {
+          kind: "subagent",
+          parentSessionID: child,
+          childSessionID: nested,
+          agent: "explore",
+          description: "Interrupted nested child",
+        },
+        run: Effect.never,
+      })
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "synthetic", payload: { text: "parked before interruption" }, delivery: "steer" },
+      })
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "user", payload: { text: "queued before interruption" }, delivery: "queue" },
+      })
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, replies(database, child, "Child done"), { join: true })
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.wake(nested)
+      yield* execution.interrupt(nested)
+      yield* execution.awaitIdle(nested)
+
+      expect((yield* store.get(nested))?.outcome).toBe("interrupted")
+      yield* jobs.cancelSession(nested)
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "synthetic", payload: { text: "post-stop steer" }, delivery: "steer" },
+      })
+
+      expect(yield* SessionBackground.pendingInbox(database.db, store, nested)).toEqual([
+        { sessionID: nested, type: "user", delivery: "queue" },
+        { sessionID: nested, type: "synthetic", delivery: "steer" },
+      ])
+      expect((yield* SessionInbox.list(database.db, nested)).map((item) => item.type)).toEqual([
+        "synthetic",
+        "user",
+        "synthetic",
+      ])
+    }),
+  )
+
   it.effect("persists afterSeq in the job row on hold and keeps it after clear during a later turn", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
