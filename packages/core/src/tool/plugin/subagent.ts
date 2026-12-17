@@ -221,7 +221,7 @@ export const Plugin = {
               // owns the start, so the period cannot run before its boundary is registered.
               const running =
                 existing !== undefined &&
-                ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
+                ((yield* jobs.currentGeneration(existing.id))?.running ?? (yield* sessions.active).has(existing.id))
               yield* context.progress({ sessionID: child.id, status: "running" })
 
               const promptID = SessionMessage.ID.make(`msg_subagent_${context.messageID}_${context.id}`)

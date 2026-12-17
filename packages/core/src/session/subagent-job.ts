@@ -469,6 +469,17 @@ const make = Effect.gen(function* () {
   })
 
   const startGeneration = Effect.fn(function* (recovery: Recovery, promptID?: SessionMessage.ID) {
+    const existing = yield* jobs.get(recovery.childSessionID)
+    if (
+      recovery.pluginID === undefined &&
+      promptID !== undefined &&
+      existing?.status === "running" &&
+      (yield* jobs.currentGeneration(recovery.childSessionID, existing.generation))?.running === false
+    ) {
+      yield* register(recovery, existing, promptID)
+      yield* close(existing.generation)
+      return existing
+    }
     yield* restorePrompts(recovery)
     const active = yield* current(recovery.childSessionID)
     if (active !== undefined) revisions.set(active.generation, (revisions.get(active.generation) ?? 0) + 1)
