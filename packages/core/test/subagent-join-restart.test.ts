@@ -32,6 +32,7 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
 import { Tool } from "@opencode/core/tool"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -51,6 +52,7 @@ const it = testEffect(
       CodeModeRepl.node,
       CodeModeSnapshotFile.node,
       Session.node,
+      SubagentAdmissionStore.node,
     ]),
   ),
 )
@@ -113,6 +115,7 @@ describe("subagent_join held subagent restart recovery", () => {
           gui: () => Effect.succeed(undefined),
           close: () => Effect.void,
           awaitActivation: Effect.void,
+          ready: Effect.succeed(true),
           hold: () => Effect.succeed(Effect.void),
         }),
       )

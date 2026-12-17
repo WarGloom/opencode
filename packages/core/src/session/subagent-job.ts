@@ -484,6 +484,7 @@ const make = Effect.gen(function* () {
         notificationID:
           recovery.generation === undefined ? undefined : SessionMessage.ID.make(`msg_subagent_${recovery.generation}`),
         durable: recovery.pluginID !== undefined,
+        cancel: cancelHook(jobs, execution, recovery.childSessionID, stopTree),
         accept:
           recovery.pluginID === undefined
             ? undefined
