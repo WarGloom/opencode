@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import Notifications from "../../../../src/feature-plugins/system/notifications"
-import type { OpenCodeEvent, PermissionAsked } from "@opencode/client"
+import { createTuiAttention } from "../../../../src/attention"
+import type { LocationRef, OpenCodeEvent, PermissionAsked } from "@opencode/client"
 import type { AttentionNotifyOptions, Context, Route, ToastOptions } from "@opencode/plugin/tui/context"
 import { EventEmitter } from "node:events"
 
-type Session = { id: string; title: string; projectID: string; parentID?: string }
+type Session = { id: string; title: string; projectID: string; location: LocationRef; parentID?: string }
 type Model = Extract<OpenCodeEvent, { type: "session.step.started" }>["data"]["model"]
 const astra = { providerID: "openai", id: "gpt-6.3-astra" } satisfies Model
 
@@ -16,6 +17,7 @@ async function setup(route: Route = { type: "session", sessionID: "session" }, s
     id,
     title,
     projectID: "project",
+    location: { directory: "/private/projects/demo" },
     ...(parentID && { parentID }),
   })
   const sessions: Record<string, Session> = {
@@ -28,19 +30,48 @@ async function setup(route: Route = { type: "session", sessionID: "session" }, s
     timeout: session("timeout", "Timeout session"),
   }
   const running = new Set<string>()
-  const renderer = new EventEmitter()
+  const jobs: Array<{ kind: "subagent"; status: "running" }> = []
+  const tabs: Array<{ sessionID: string; title?: string }> = []
+  const metadata: Record<string, Session> = {}
+  const reads: Array<Promise<void>> = []
+  const delivered: Array<{ title?: string; message: string }> = []
+  const played: number[] = []
+  const renderer = Object.assign(new EventEmitter(), {
+    isDestroyed: false,
+    triggerNotification(message: string, title?: string) {
+      delivered.push({ title, message })
+      return true
+    },
+  })
+  const attention = createTuiAttention({
+    renderer,
+    config: { attention: { notifications: true, sound: true, volume: 0.4, sound_pack: "opencode.default", sounds: {} } },
+    audio: {
+      async loadSoundFile() {
+        return 1
+      },
+      play(sound) {
+        played.push(sound)
+        return sound
+      },
+    },
+  })
+  const effects: Array<ReturnType<typeof attention.notify>> = []
 
   await Notifications.setup({
     renderer,
     ui: {
       router: { current: () => route },
+      tabs: { list: () => tabs },
       model: { current: () => ({ providerID: selected.providerID, modelID: selected.id, variant: selected.variant }) },
       toast: { show: (toast: ToastOptions) => toasts.push(toast) },
     },
     attention: {
-      async notify(input: AttentionNotifyOptions) {
+      notify(input: AttentionNotifyOptions) {
         notifications.push(input)
-        return { ok: true, notification: true, sound: true }
+        const effect = attention.notify(input)
+        effects.push(effect)
+        return effect
       },
     },
     data: {
@@ -61,13 +92,20 @@ async function setup(route: Route = { type: "session", sessionID: "session" }, s
       },
       session: {
         get: (sessionID: string) => sessions[sessionID],
-        family: () => ["session", "subagent", "second", "nested"],
+        sync(sessionID: string) {
+          const read = Promise.resolve().then(() => {
+            if (metadata[sessionID]) sessions[sessionID] = metadata[sessionID]
+          })
+          reads.push(read)
+          return read
+        },
+        family: (id: string) => (id === "session" ? ["session", "subagent", "second", "nested"] : []),
         status: (sessionID: string) => (running.has(sessionID) ? "running" : "idle"),
       },
       project: {
         get: (id: string) => (id === "project" ? { canonical: "/private/projects/demo", name: " \n" } : undefined),
       },
-      job: { list: () => [] },
+      job: { list: (id: string) => (id === "session" ? jobs : []) },
     },
   } as unknown as Context)
 
@@ -79,8 +117,18 @@ async function setup(route: Route = { type: "session", sessionID: "session" }, s
     notifications,
     toasts,
     running,
+    jobs,
     renderer,
+    delivered,
+    played,
+    tabs,
+    metadata,
+    reads,
     emit,
+    async settle() {
+      await Promise.all(reads)
+      await Promise.all(effects)
+    },
     publish(event: Extract<OpenCodeEvent, { durable: { version: 1 } }>) {
       emit({ ...event, durable: { ...event.durable, seq: ++seq } })
     },
@@ -186,7 +234,7 @@ function measuredStep(
 
 const formNotification: AttentionNotifyOptions = {
   title: "Input requested",
-  message: "Input needs response · demo · Demo session",
+  message: "Input needs response · Demo session · demo",
   notification: { when: "blurred" },
   sound: { name: "question", when: "always" },
 }
@@ -196,22 +244,16 @@ const titledFormNotification: AttentionNotifyOptions = {
   title: "Confirm deployment",
 }
 
-const globalFormNotification: AttentionNotifyOptions = {
-  ...formNotification,
-  title: "demo-mcp is requesting input",
-  message: "Input needs response",
-}
-
 const permissionNotification: AttentionNotifyOptions = {
   title: "Demo session",
-  message: "Permission needs input · demo",
+  message: "Permission needs input · Demo session · demo",
   notification: { when: "blurred" },
   sound: { name: "permission", when: "always" },
 }
 
 const completionNotification: AttentionNotifyOptions = {
   title: "Demo session",
-  message: "Session done · demo",
+  message: "Session done · Demo session · demo",
   notification: { when: "blurred" },
   sound: { name: "done", when: "always" },
 }
@@ -400,8 +442,9 @@ describe("internal notifications TUI plugin", () => {
     },
   )
 
-  test("notifies for form and permission requests with blurred notifications and always-on sounds", async () => {
+  test("notifies for main-session forms and permissions through the blurred renderer and sound", async () => {
     const harness = await setup()
+    harness.renderer.emit("blur")
 
     harness.emit({
       id: "event-1",
@@ -410,12 +453,19 @@ describe("internal notifications TUI plugin", () => {
       data: { form: { ...form("form-1"), title: "Confirm deployment" } },
     })
     harness.emit({ id: "event-3", created: 0, type: "permission.asked", data: permission("permission-1") })
+    await harness.settle()
 
     expect(harness.notifications).toEqual([titledFormNotification, permissionNotification])
+    expect(harness.delivered).toEqual([
+      { title: "Confirm deployment", message: "Input needs response · Demo session · demo" },
+      { title: "Demo session", message: "Permission needs input · Demo session · demo" },
+    ])
+    expect(harness.played).toHaveLength(2)
   })
 
-  test("notifies for global forms once the TUI can render them", async () => {
+  test("does not alert for an unowned global form", async () => {
     const harness = await setup()
+    harness.renderer.emit("blur")
 
     harness.emit({
       id: "event-1",
@@ -424,7 +474,9 @@ describe("internal notifications TUI plugin", () => {
       data: { form: { ...form("form-1", "global"), title: "demo-mcp is requesting input" } },
     })
 
-    expect(harness.notifications).toEqual([globalFormNotification])
+    await harness.settle()
+    expect(harness.delivered).toEqual([])
+    expect(harness.played).toEqual([])
   })
 
   test("dedupes pending forms and permissions until they are resolved", async () => {
@@ -461,14 +513,42 @@ describe("internal notifications TUI plugin", () => {
   test("notifies for terminal lifecycle events even when attached after execution started", async () => {
     const harness = await setup()
 
+    harness.renderer.emit("focus")
     harness.emit(executionSucceeded("event-1"))
     harness.emit(executionStarted("event-2"))
+    harness.renderer.emit("blur")
     harness.emit(executionSucceeded("event-3"))
+    await harness.settle()
 
     expect(harness.notifications).toEqual([completionNotification, completionNotification])
+    expect(harness.delivered).toEqual([{ title: "Demo session", message: "Session done · Demo session · demo" }])
+    expect(harness.played).toHaveLength(2)
   })
 
-  test("uses the uncached session's startup folder and short suffix without replaying completion", async () => {
+  test("recovers the exact title of a cold inactive tab with a single metadata read", async () => {
+    const harness = await setup()
+    const id = "ses_efedcba12345Abcd1234Q7x8Z2"
+    harness.renderer.emit("blur")
+    harness.tabs.push({ sessionID: id, title: "…Q7x8Z2" })
+    harness.metadata[id] = {
+      id,
+      title: "Review release notes",
+      projectID: "remote-project",
+      location: { directory: "/private/worktrees/release-notes", workspaceID: "wrk_release" },
+    }
+    const done = { ...executionSucceeded("done", id), durable: { ...durable(id), seq: 6 } }
+    harness.emit(done)
+    harness.emit(done)
+    await harness.settle()
+
+    expect(harness.delivered).toEqual([
+      { title: "Review release notes", message: "Session done · Review release notes · release-notes" },
+    ])
+    expect(harness.reads).toHaveLength(1)
+    expect(harness.played).toHaveLength(1)
+  })
+
+  test("does not infer main ownership from the startup location", async () => {
     const harness = await setup()
     const sessionID = "ses_efedcba12345Abcd1234Q7x8Z2"
     harness.emit({ ...executionStarted("start", sessionID), location: { directory: "/private/team/workspace" } })
@@ -476,76 +556,101 @@ describe("internal notifications TUI plugin", () => {
     harness.emit(executionSucceeded("done", sessionID))
     harness.emit(executionSucceeded("replayed-done", sessionID))
 
-    expect(harness.notifications.map((notice) => notice.message)).toEqual(["Session done · workspace · …Q7x8Z2"])
+    expect(harness.notifications).toEqual([])
+    expect(harness.reads).toHaveLength(0)
   })
 
-  test("identifies an uncached form without borrowing the active session's project", async () => {
+  test("uses a matching persisted tab title only after metadata confirms main ownership", async () => {
     const harness = await setup()
-    const sessionID = "ses_efedcba12345Abcd1234n3P0t4"
-    harness.emit({ id: "ask", created: 0, type: "form.created", data: { form: form("form-1", sessionID) } })
+    const id = "ses_efedcba12345Abcd1234Q7x8Z2"
+    harness.renderer.emit("blur")
+    harness.tabs.push({ sessionID: "session", title: "Active tab" }, { sessionID: id, title: "Review release notes" })
+    harness.metadata[id] = { id, title: "", projectID: "other", location: { directory: "/" } }
+    harness.emit(executionSucceeded("done", id))
+    expect(harness.delivered).toEqual([])
+    await harness.settle()
 
-    expect(harness.notifications).toEqual([{ ...formNotification, message: "Input needs response · …n3P0t4" }])
+    expect(harness.delivered).toEqual([
+      { title: "Review release notes", message: "Session done · Review release notes" },
+    ])
+    expect(harness.reads).toHaveLength(1)
   })
 
-  test("uses the short suffix for a blank cached title and takes only the event folder on a cache miss", async () => {
+  test("uses project or event folder for a verified main session with no readable title", async () => {
     const harness = await setup()
+    harness.renderer.emit("blur")
     harness.emit(executionSucceeded("blank", "ses_efedcba12345Abcd1234m5Y7p9"))
+    const remote = "ses_efedcba12345Abcd1234r9Cm2q"
+    harness.tabs.push({ sessionID: remote })
+    harness.metadata[remote] = { id: remote, title: "", projectID: "other", location: { directory: "/" } }
     harness.emit({
-      ...executionSucceeded("remote", "ses_efedcba12345Abcd1234r9Cm2q"),
+      ...executionSucceeded("remote", remote),
       location: { directory: "C:\\private\\project" },
     })
+    harness.emit(executionSucceeded("unknown", "ses_efedcba12345Abcd1234n3P0t4"))
+    await harness.settle()
 
-    expect(harness.notifications.map((notice) => [notice.title, notice.message])).toEqual([
-      [undefined, "Session done · demo · …m5Y7p9"],
-      [undefined, "Session done · project · …r9Cm2q"],
+    expect(harness.delivered).toEqual([
+      { title: "demo", message: "Session done · demo" },
+      { title: "project", message: "Session done · project" },
     ])
   })
 
-  test("uses sound-only notifications and subagent_done sound for subagent sessions", async () => {
+  test.each(["subagent", "nested", "cold-child", "unknown", "unresolved-tab", "unresolved-current"])(
+    "keeps %s attention silent",
+    async (id) => {
+      const harness = await setup(id === "unresolved-current" ? { type: "session", sessionID: id } : undefined)
+      const location = { directory: "/private/other/worktree", workspaceID: "wrk_other" }
+      harness.renderer.emit("blur")
+      if (id === "cold-child" || id === "unresolved-tab") harness.tabs.push({ sessionID: id, title: "Saved tab" })
+      if (id === "cold-child") {
+        harness.metadata[id] = { id, title: "Nested child", projectID: "other", location, parentID: "subagent" }
+      }
+
+      harness.emit({ id: "form", created: 0, type: "form.created", location, data: { form: form("form-1", id) } })
+      harness.emit({ id: "ask", created: 0, type: "permission.asked", location, data: permission("permission-1", id) })
+      await harness.settle()
+      harness.publish({ ...executionSucceeded("done", id), location })
+      await harness.settle()
+      harness.publish(executionStarted("restart", id))
+      harness.publish({ ...executionFailed("failure", id), location })
+      await harness.settle()
+      harness.publish(executionStarted("interrupt-start", id))
+      harness.publish({
+        id: "interrupt",
+        created: 0,
+        type: "session.execution.interrupted",
+        location,
+        durable: durable(id),
+        data: { sessionID: id, reason: "user" },
+      })
+      await harness.settle()
+
+      expect(harness.delivered).toEqual([])
+      expect(harness.played).toEqual([])
+      expect(harness.toasts).toEqual([])
+    },
+  )
+
+  test("alerts for main completion only once descendants and subagent jobs stop running", async () => {
     const harness = await setup()
+    harness.renderer.emit("blur")
+    harness.running.add("nested")
 
-    harness.emit({
-      id: "event-1",
-      created: 0,
-      type: "form.created",
-      data: { form: { ...form("form-1", "subagent"), title: "Questions" } },
-    })
-    harness.emit(executionStarted("event-2", "subagent"))
-    harness.emit(executionSucceeded("event-3", "subagent"))
-
-    expect(harness.notifications).toEqual([
-      {
-        title: "Questions",
-        message: "Input needs response · demo · Subagent session",
-        notification: false,
-        sound: { name: "question", when: "always" },
-      },
-      {
-        title: "Subagent session",
-        message: "Session done · demo",
-        notification: false,
-        sound: { name: "subagent_done", when: "always" },
-      },
-    ])
-  })
-
-  test("plays done only once none of the session's direct children is running", async () => {
-    const harness = await setup()
-    for (const id of ["subagent", "second", "nested"]) harness.running.add(id)
-
-    // Each running child's report wakes the session again, so it isn't done yet.
     harness.emit(executionStarted("event-1"))
     harness.emit(executionSucceeded("event-2"))
-    harness.running.delete("subagent")
+    harness.running.delete("nested")
+    harness.jobs.push({ kind: "subagent", status: "running" })
     harness.emit(executionStarted("event-3"))
     harness.emit(executionSucceeded("event-4"))
     expect(harness.notifications).toEqual([])
 
-    // Once the last child is idle the session is done. The grandchild still running reports to its own parent.
-    harness.running.delete("second")
+    harness.jobs.pop()
     harness.emit(executionStarted("event-5"))
     harness.emit(executionSucceeded("event-6"))
-    expect(harness.notifications).toEqual([completionNotification])
+    await harness.settle()
+    expect(harness.delivered).toEqual([{ title: "Demo session", message: "Session done · Demo session · demo" }])
+    expect(harness.played).toHaveLength(1)
   })
 
   test("notifies session errors once and suppresses the following idle done notification", async () => {
@@ -558,7 +663,7 @@ describe("internal notifications TUI plugin", () => {
     expect(harness.notifications).toEqual([
       {
         title: "Demo session",
-        message: "Session failed · demo",
+        message: "Session failed · Demo session · demo",
         notification: { when: "blurred" },
         sound: { name: "error", when: "always" },
       },
@@ -575,6 +680,8 @@ describe("internal notifications TUI plugin", () => {
       data: { sessionID: "session", reason: "user" },
     })
 
-    expect(harness.notifications).toEqual([{ ...completionNotification, message: "Session interrupted · demo" }])
+    expect(harness.notifications).toEqual([
+      { ...completionNotification, message: "Session interrupted · Demo session · demo" },
+    ])
   })
 })

@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { AttentionSoundName } from "@opencode/plugin/tui/context"
+import { isFallbackTitle } from "@opencode/util/session-title-fallback"
 import { win32 } from "node:path"
 import stripAnsi from "strip-ansi"
 import { normalizeModelVariant } from "../../model-preference"
@@ -10,6 +11,7 @@ import { formatContextUsage } from "../../util/session"
 const ASTRA_SOFT_LIMIT = 250_000
 type Step = Extract<OpenCodeEvent, { type: "session.step.started" }>["data"]
 type ExecutionUsage = { readonly seq: number; readonly step?: Step; readonly input?: number }
+type ExecutionEnd = Extract<OpenCodeEvent, { type: `session.execution.${"succeeded" | "interrupted" | "failed"}` }>
 
 function label(value: string | undefined, limit: number) {
   const text = stripAnsi(value ?? "")
@@ -24,29 +26,30 @@ function folderLabel(directory: string | undefined) {
   return directory ? label(win32.basename(directory), 28) : undefined
 }
 
-// Only direct children: a grandchild reports to its own parent, so waiting on it could mean no sound at all. Running
-// shells don't count, or a session with a dev server running would never play one.
+function sessionLabel(title: string | undefined, sessionID: string) {
+  const text = label(title, 48)
+  if (!text || isFallbackTitle(text)) return
+  if (text === sessionID || text === sessionID.slice(-6) || text === `…${sessionID.slice(-6)}`) return
+  return text
+}
+
 function hasRunningChild(context: Plugin.Context, sessionID: string) {
-  return context.data.session
-    .family(sessionID)
-    .some(
-      (child) =>
-        child !== sessionID &&
-        context.data.session.get(child)?.parentID === sessionID &&
-        context.data.session.status(child) === "running",
-    )
+  return (
+    context.data.session.family(sessionID).some((id) => id !== sessionID && context.data.session.status(id) === "running") ||
+    context.data.job.list(sessionID).some((job) => job.kind === "subagent" && job.status === "running")
+  )
 }
 
 export default Plugin.define({
   id: "opencode.notifications",
   setup(context) {
-    const errored = new Set<string>()
-    const terminal = new Set<string>()
+    const terminal = new Map<string, string>()
     const forms = new Set<string>()
     const permissions = new Set<string>()
     const startupFolders = new Map<string, string>()
     const usage = new Map<string, ExecutionUsage>()
     const reminded = new Set<string>()
+    let disposed = false
     let focused = true
     const focus = () => (focused = true)
     const blur = () => (focused = false)
@@ -56,25 +59,56 @@ export default Plugin.define({
     const notify = (
       sessionID: string,
       action: string,
-      options: { readonly sound: AttentionSoundName; readonly title?: string; readonly directory?: string },
+      options: {
+        readonly sound: AttentionSoundName
+        readonly title?: string
+        readonly directory?: string
+        readonly completed?: boolean
+        readonly error?: string
+        readonly current: () => boolean
+      },
     ) => {
-      const session = sessionID === "global" ? undefined : context.data.session.get(sessionID)
-      const sessionTitle = label(session?.title, 48)
+      if (sessionID === "global") return
       const formTitle = label(options.title, 48)
-      const project = session && context.data.project.get(session.projectID)
-      const projectLabel =
-        label(project?.name, 28) ||
-        folderLabel(project?.canonical) ||
-        folderLabel(options.directory ?? session?.location.directory) ||
-        startupFolders.get(sessionID)
-      const suffix = !sessionTitle && /^ses_[A-Za-z0-9]+([A-Za-z0-9]{6})$/u.exec(sessionID)?.[1]
-      const identity = formTitle || !sessionTitle ? sessionTitle || (suffix ? `…${suffix}` : "Unnamed session") : undefined
-      void context.attention.notify({
-        title: formTitle || sessionTitle,
-        message: sessionID === "global" ? action : [action, projectLabel, identity].filter(Boolean).join(" · "),
-        notification: session?.parentID !== undefined ? false : { when: "blurred" },
-        sound: { name: options.sound, when: "always" },
-      })
+      const eventFolder = folderLabel(options.directory) || startupFolders.get(sessionID)
+      const send = (session: ReturnType<typeof context.data.session.get>, title?: string) => {
+        if (disposed || !options.current() || !session || session.parentID !== undefined) return
+        if (options.completed && hasRunningChild(context, sessionID)) return
+        const project = context.data.project.get(session.projectID)
+        const projectLabel =
+          label(project?.name, 28) ||
+          folderLabel(project?.canonical) ||
+          folderLabel(session.location.directory) ||
+          eventFolder
+        if (!options.completed || title || projectLabel) {
+          void context.attention.notify({
+            title: formTitle || title || projectLabel,
+            message: [action, title, projectLabel].filter(Boolean).join(" · "),
+            notification: { when: "blurred" },
+            sound: { name: options.sound, when: "always" },
+          })
+        }
+        if (options.error !== undefined) {
+          context.ui.toast.show({ sessionID, title: "Session failed", message: options.error, variant: "error" })
+        }
+      }
+
+      const session = context.data.session.get(sessionID)
+      if (session?.parentID !== undefined) return
+      const title = sessionLabel(session?.title, sessionID)
+      if (title) return send(session, title)
+
+      const tab = context.ui.tabs.list().find((item) => item.sessionID === sessionID)
+      const tabTitle = sessionLabel(tab?.title, sessionID)
+      if (session && tabTitle) return send(session, tabTitle)
+      const route = context.ui.router.current()
+      if (!session && !tab && (route.type !== "session" || route.sessionID !== sessionID)) return
+
+      const sendResolved = () => {
+        const resolved = context.data.session.get(sessionID)
+        send(resolved, sessionLabel(resolved?.title, sessionID) || tabTitle)
+      }
+      void context.data.session.sync(sessionID).then(sendResolved, sendResolved)
     }
 
     const resetContext = (sessionID: string, seq: number) => {
@@ -82,20 +116,20 @@ export default Plugin.define({
       if (current && seq > current.seq) usage.set(sessionID, { seq })
     }
 
-    const started = (sessionID: string) => {
-      errored.delete(sessionID)
-      terminal.delete(sessionID)
-    }
-    const ended = (sessionID: string, message = "Session done", directory?: string) => {
+    const ended = (event: ExecutionEnd, message: string) => {
+      const { sessionID } = event.data
       if (terminal.has(sessionID)) return
-      terminal.add(sessionID)
-      if (errored.has(sessionID)) {
-        errored.delete(sessionID)
-        startupFolders.delete(sessionID)
-        return
+      terminal.set(sessionID, event.id)
+      const error = event.type === "session.execution.failed" ? event.data.error : undefined
+      if (!error || !["provider.free-limit", "provider.go-limit", "provider.go-access"].includes(error.type)) {
+        notify(sessionID, message, {
+          sound: error ? "error" : "done",
+          directory: event.location?.directory,
+          completed: event.type === "session.execution.succeeded",
+          error: error?.message,
+          current: () => terminal.get(sessionID) === event.id,
+        })
       }
-      const session = context.data.session.get(sessionID)
-      notify(sessionID, message, { sound: session?.parentID ? "subagent_done" : "done", directory })
       startupFolders.delete(sessionID)
     }
 
@@ -107,6 +141,7 @@ export default Plugin.define({
           sound: "question",
           title: event.data.form.title,
           directory: event.location?.directory,
+          current: () => forms.has(event.data.form.id),
         })
       }),
       context.data.on("form.replied", (event) => forms.delete(event.data.id)),
@@ -117,6 +152,7 @@ export default Plugin.define({
         notify(event.data.sessionID, "Permission needs input", {
           sound: "permission",
           directory: event.location?.directory,
+          current: () => permissions.has(event.data.id),
         })
       }),
       context.data.on("permission.replied", (event) => permissions.delete(event.data.requestID)),
@@ -126,7 +162,7 @@ export default Plugin.define({
       }),
       context.data.on("session.execution.started", (event) => {
         const { sessionID } = event.data
-        started(sessionID)
+        terminal.delete(sessionID)
         const folder = folderLabel(event.location?.directory)
         if (folder) startupFolders.set(sessionID, folder)
         else startupFolders.delete(sessionID)
@@ -154,6 +190,7 @@ export default Plugin.define({
       }),
       context.data.on("session.revert.committed", (event) => resetContext(event.data.sessionID, event.durable.seq)),
       context.data.on("session.deleted", (event) => {
+        terminal.delete(event.data.sessionID)
         startupFolders.delete(event.data.sessionID)
         usage.delete(event.data.sessionID)
         reminded.delete(event.data.sessionID)
@@ -163,10 +200,9 @@ export default Plugin.define({
         const { sessionID } = event.data
         const current = usage.get(sessionID)
         if (current && event.durable.seq > current.seq) usage.delete(sessionID)
-        // A running subagent's report wakes the session again, so it isn't done yet. Subagent sounds stay as they were.
         const session = context.data.session.get(sessionID)
-        if (!session?.parentID && hasRunningChild(context, sessionID)) return
-        ended(sessionID, "Session done", event.location?.directory)
+        if (session && session.parentID === undefined && hasRunningChild(context, sessionID)) return
+        ended(event, "Session done")
 
         if (!current || event.durable.seq <= current.seq || reminded.has(sessionID)) return
         const { input, step } = current
@@ -182,14 +218,6 @@ export default Plugin.define({
           normalizeModelVariant(selected.variant) !== normalizeModelVariant(step.model.variant)
         )
           return
-        if (
-          context.data.session
-            .family(sessionID)
-            .some((id) => id !== sessionID && context.data.session.status(id) === "running")
-        )
-          return
-        if (context.data.job.list(sessionID).some((job) => job.kind === "subagent" && job.status === "running")) return
-
         reminded.add(sessionID)
         context.ui.toast.show({
           sessionID,
@@ -200,31 +228,16 @@ export default Plugin.define({
       }),
       context.data.on("session.execution.interrupted", (event) => {
         usage.delete(event.data.sessionID)
-        ended(event.data.sessionID, "Session interrupted", event.location?.directory)
+        ended(event, "Session interrupted")
       }),
       context.data.on("session.execution.failed", (event) => {
-        const sessionID = event.data.sessionID
-        usage.delete(sessionID)
-        if (terminal.has(sessionID)) return
-        if (errored.has(sessionID)) {
-          ended(sessionID)
-          return
-        }
-        errored.add(sessionID)
-        if (!["provider.free-limit", "provider.go-limit", "provider.go-access"].includes(event.data.error.type)) {
-          notify(sessionID, "Session failed", { sound: "error", directory: event.location?.directory })
-          context.ui.toast.show({
-            sessionID,
-            title: "Session failed",
-            message: event.data.error.message,
-            variant: "error",
-          })
-        }
-        ended(sessionID)
+        usage.delete(event.data.sessionID)
+        ended(event, "Session failed")
       }),
     ]
 
     return () => {
+      disposed = true
       context.renderer.off("focus", focus)
       context.renderer.off("blur", blur)
       dispose.reverse().forEach((cleanup) => cleanup())
