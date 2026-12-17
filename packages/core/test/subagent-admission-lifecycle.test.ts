@@ -662,6 +662,73 @@ describe("subagent admission lifecycle", () => {
     }),
   )
 
+  it.live("does not hold the admission serializer while a native join waits for settlement", () =>
+    Effect.gen(function* () {
+      const { host, input, parent, llm, bus } = yield* admissionFixture
+      const sessions = yield* Session.Service
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const finishing = yield* Deferred.make<void>()
+      const finishRelease = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(finishRelease, undefined))
+      let hold = true
+      const publish = bus.publish
+      const pauseAfterCommit: Bus.Interface["publish"] = (definition, data, options) =>
+        publish(definition, data, options).pipe(
+          Effect.tap((event) => {
+            if (!hold || event.type !== SessionEvent.Execution.Succeeded.type) return Effect.void
+            hold = false
+            return Deferred.succeed(finishing, undefined).pipe(Effect.andThen(Deferred.await(finishRelease)))
+          }),
+        )
+      const publication = spyOn(bus, "publish").mockImplementation(pauseAfterCommit)
+      yield* Effect.addFinalizer(() => Effect.sync(() => publication.mockRestore()))
+
+      const gate = yield* llm.gate()
+      yield* Effect.addFinalizer(() => gate.release)
+      const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "serializer-wait", target: { kind: "create" } })
+      const started = yield* host.experimental.subagent.start({
+        admissionID: prepared.admissionID,
+        prompt: { text: "first" },
+        delivery: "queue",
+        mode: "background",
+        completion: "none",
+      })
+      if (started.run === undefined) throw new Error("Native start omitted its run")
+      yield* gate.started.pipe(Effect.timeout("2 seconds"))
+      yield* gate.release
+      yield* Deferred.await(finishing).pipe(Effect.timeout("2 seconds"))
+
+      const jobs = yield* Job.Service
+      const waitEntered = yield* Deferred.make<void>()
+      const wait = jobs.wait
+      const waiting = spyOn(jobs, "wait").mockImplementation((request) => {
+        if (request.id === started.run?.childSessionID && request.generation === started.run?.generation)
+          return Deferred.succeed(waitEntered, undefined).pipe(Effect.andThen(wait(request)))
+        return wait(request)
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => waiting.mockRestore()))
+
+      const subagents = yield* SubagentJob.Service
+      const pending = yield* subagents
+        .start({
+          kind: "subagent",
+          parentSessionID: parent.id,
+          childSessionID: started.run.childSessionID,
+          agent: "reviewer",
+          description: "native join",
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(waitEntered).pipe(Effect.timeout("2 seconds"))
+
+      const admissions = yield* SubagentAdmissionStore.Service
+      const released = yield* admissions.serialized(Effect.succeed(true)).pipe(Effect.timeoutOption("200 millis"))
+      expect(released._tag).toBe("Some")
+
+      yield* Fiber.interrupt(pending)
+      yield* Deferred.succeed(finishRelease, undefined)
+    }),
+  )
+
   it.live("anchors primary team members to an authentic provisioning tool and revokes later authority", () =>
     Effect.gen(function* () {
       const { sessions, host, input, bus, parent, invokingMessageID } = yield* admissionFixture
