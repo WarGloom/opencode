@@ -46,7 +46,7 @@ describe("SubagentCompletion", () => {
       const notificationID = SessionMessage.ID.create()
       const sent: SyntheticInput[] = []
       const sessions: SubagentCompletion.SyntheticSession = {
-        synthetic: (input) =>
+        report: (input) =>
           Effect.sync(() => {
             sent.push(input)
             return input

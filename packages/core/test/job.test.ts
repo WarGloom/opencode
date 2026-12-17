@@ -1348,7 +1348,7 @@ describe("Job shell persistent marker", () => {
           persistent: true,
         })
 
-        const info = { id: "sh_legacy", type: "shell", status: "running" as const, started_at: 1 }
+        const info = { id: "sh_legacy", type: "shell", status: "running" as const, started_at: 1, generation: "legacy" }
         expect(JobList.item(info, legacyRecovery)).not.toHaveProperty("persistent")
         expect(JobList.item(info, markedRecovery)).toMatchObject({ kind: "shell", persistent: true })
 

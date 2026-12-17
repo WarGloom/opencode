@@ -507,7 +507,7 @@ export const layer = Layer.effect(
           const attempt = yield* journal.begin(input.sessionID, input.owner, info?.status === "running" ? info.generation : undefined)
           if (!attempt) return undefined
           const [watermark] = yield* store.messages({ sessionID: input.sessionID, order: "desc", limit: 1 })
-          if (!(yield* captured.interrupt("recovery:" + attempt.record.id))) {
+          if (!(yield* captured.interrupt(`recovery:${attempt.record.id}`))) {
             yield* journal.finish(attempt, "failed", "Recovery did not capture an active execution")
             yield* journal.forget(attempt)
             return undefined
