@@ -838,43 +838,43 @@ describe("SubagentReport under subagent_join", () => {
 
   it.effect("a reused subagent's later report starts after the previous report's cursor and NO_TEXT is used when empty", () =>
     Effect.gen(function* () {
-      const database = yield* Database.Service
-      const jobs = yield* Job.Service
-      const parent = sessionID("ses_join_reuse_parent")
-      const child = sessionID("ses_join_reuse_child")
-      yield* seedSessions(database, [parent])
-      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Reused" })
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const parent = sessionID("ses_join_reuse_parent")
+        const child = sessionID("ses_join_reuse_child")
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Reused" })
 
-      const scope = yield* Scope.make()
-      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, replies(database, child, "First answer", "Second answer"), {
-        join: true,
-      })
-      const execution = Context.get(context, SessionExecution.Service)
-      const stopTree = stopTreeFor(jobs, execution)
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, replies(database, child, "First answer", "Second answer"), {
+          join: true,
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+        const stopTree = stopTreeFor(jobs, execution)
 
-      yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Reused"), { stopTree })
-      yield* execution.awaitIdle(child)
-      let reports = yield* SessionInbox.list(database.db, parent)
-      expect(reports).toHaveLength(1)
-      expect(text(reports[0])).toContain("First answer")
+        yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Reused"), { stopTree })
+        yield* execution.awaitIdle(child)
+        let reports = yield* SessionInbox.list(database.db, parent)
+        expect(reports).toHaveLength(1)
+        expect(text(reports[0])).toContain("First answer")
 
-      yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Reused"), { stopTree })
-      yield* execution.awaitIdle(child)
-      reports = yield* SessionInbox.list(database.db, parent)
-      expect(reports).toHaveLength(2)
-      expect(text(reports[1])).toContain("Second answer")
-      expect(text(reports[1])).not.toContain("First answer")
+        yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Reused"), { stopTree })
+        yield* execution.awaitIdle(child)
+        reports = yield* SessionInbox.list(database.db, parent)
+        expect(reports).toHaveLength(2)
+        expect(text(reports[1])).toContain("Second answer")
+        expect(text(reports[1])).not.toContain("First answer")
 
-      // An empty run with a report marker still produces NO_TEXT.
-      const emptyChild = sessionID("ses_join_empty_child")
-      yield* seedSessions(database, [emptyChild], { parent_id: parent, agent: "explore", title: "Empty" })
-      yield* SubagentJob.start(jobs, execution, recoveryFor(parent, emptyChild, "Empty"), { stopTree })
-      yield* execution.awaitIdle(emptyChild)
-      reports = yield* SessionInbox.list(database.db, parent)
-      expect(reports).toHaveLength(3)
-      expect(text(reports[2])).toContain(SubagentCompletion.NO_TEXT)
-    }),
+        // An empty run with a report marker still produces NO_TEXT.
+        const emptyChild = sessionID("ses_join_empty_child")
+        yield* seedSessions(database, [emptyChild], { parent_id: parent, agent: "explore", title: "Empty" })
+        yield* SubagentJob.start(jobs, execution, recoveryFor(parent, emptyChild, "Empty"), { stopTree })
+        yield* execution.awaitIdle(emptyChild)
+        reports = yield* SessionInbox.list(database.db, parent)
+        expect(reports).toHaveLength(3)
+        expect(text(reports[2])).toContain(SubagentCompletion.NO_TEXT)
+      }),
   )
 
   it.effect("unholds through prepare when a held subagent wakes after owned work completes", () =>
@@ -1148,6 +1148,71 @@ describe("SubagentReport under subagent_join", () => {
       expect(items.filter((item) => item.sessionID === child)).toEqual([
         { sessionID: child, type: "user", delivery: "queue" },
         { sessionID: child, type: "synthetic", delivery: "steer" },
+      ])
+    }),
+  )
+
+  it.effect("filters a pre-interruption steer after a real wake and interrupt", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const inbox = yield* SessionInbox.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_pending_interruption_parent")
+      const child = sessionID("ses_pending_interruption_child")
+      const nested = sessionID("ses_pending_interruption_nested")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore" })
+      yield* seedSessions(database, [nested], { parent_id: child, agent: "explore" })
+
+      yield* jobs.start({
+        id: nested,
+        type: "subagent",
+        background: true,
+        recovery: {
+          kind: "subagent",
+          parentSessionID: child,
+          childSessionID: nested,
+          agent: "explore",
+          description: "Interrupted nested child",
+        },
+        run: Effect.never,
+      })
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "synthetic", payload: { text: "parked before interruption" }, delivery: "steer" },
+      })
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "user", payload: { text: "queued before interruption" }, delivery: "queue" },
+      })
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, replies(database, child, "Child done"), { join: true })
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.wake(nested)
+      yield* execution.interrupt(nested)
+      yield* execution.awaitIdle(nested)
+
+      expect((yield* store.get(nested))?.outcome).toBe("interrupted")
+      yield* jobs.cancelSession(nested)
+      yield* inbox.admit({
+        id: SessionMessage.ID.create(),
+        sessionID: nested,
+        item: { type: "synthetic", payload: { text: "post-stop steer" }, delivery: "steer" },
+      })
+
+      expect(yield* SessionBackground.pendingInbox(database.db, store, nested)).toEqual([
+        { sessionID: nested, type: "user", delivery: "queue" },
+        { sessionID: nested, type: "synthetic", delivery: "steer" },
+      ])
+      expect((yield* SessionInbox.list(database.db, nested)).map((item) => item.type)).toEqual([
+        "synthetic",
+        "user",
+        "synthetic",
       ])
     }),
   )

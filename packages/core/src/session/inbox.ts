@@ -723,6 +723,8 @@ export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function*
       sessionID: SessionInboxTable.session_id,
       type: SessionInboxTable.type,
       delivery: SessionInboxTable.delivery,
+      enqueuedSeq: SessionInboxTable.enqueued_seq,
+      timeCreated: SessionInboxTable.time_created,
     })
     .from(SessionInboxTable)
     .where(
@@ -737,7 +739,7 @@ export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function*
   return rows.flatMap((row) => {
     if (row.type !== "user" && row.type !== "synthetic") return []
     if (row.delivery !== "steer" && row.delivery !== "queue") return []
-    return [{ sessionID: row.sessionID, type: row.type, delivery: row.delivery }]
+    return [{ sessionID: row.sessionID, type: row.type, delivery: row.delivery, enqueuedSeq: row.enqueuedSeq, timeCreated: row.timeCreated }]
   })
 })
 
