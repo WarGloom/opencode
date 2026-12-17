@@ -477,7 +477,11 @@ const make = Effect.gen(function* () {
     )
   })
 
-  const startGeneration = Effect.fn(function* (recovery: Recovery, promptID?: SessionMessage.ID) {
+  const startGeneration = Effect.fn(function* (
+    recovery: Recovery,
+    promptID?: SessionMessage.ID,
+    active?: Job.Info,
+  ) {
     const existing = yield* jobs.get(recovery.childSessionID)
     if (
       recovery.pluginID === undefined &&
@@ -490,8 +494,9 @@ const make = Effect.gen(function* () {
       return existing
     }
     yield* restorePrompts(recovery)
-    const active = yield* current(recovery.childSessionID)
-    if (active !== undefined) revisions.set(active.generation, (revisions.get(active.generation) ?? 0) + 1)
+    const currentJob = active ?? (recovery.pluginID === undefined ? undefined : yield* current(recovery.childSessionID))
+    if (currentJob !== undefined)
+      revisions.set(currentJob.generation, (revisions.get(currentJob.generation) ?? 0) + 1)
     return yield* jobs
       .start({
         id: recovery.childSessionID,
@@ -721,7 +726,11 @@ const make = Effect.gen(function* () {
   return Service.of({
     start: (recovery, promptID) =>
       (recovery.pluginID === undefined
-        ? admissions.serialized(startGeneration(recovery, promptID))
+        ? Effect.gen(function* () {
+            // Never hold the process-wide admission lock while waiting for a settling generation.
+            const active = yield* current(recovery.childSessionID)
+            return yield* admissions.serialized(startGeneration(recovery, promptID, active))
+          })
         : startGeneration(recovery, promptID)
       ).pipe(Effect.setContext(context)),
     settle,
