@@ -2,6 +2,7 @@ export * as SessionBackground from "./background.js"
 
 import type { Kind, Status } from "@opencode/schema/job"
 import { ShellPersistent } from "@opencode/schema/shell-persistent"
+import { and, desc, eq, inArray } from "drizzle-orm"
 import { DateTime, Effect } from "effect"
 import { CodeModeAgents } from "../codemode/agents.js"
 import type { Database } from "../database/database.js"
@@ -9,15 +10,18 @@ import type { Job } from "../job.js"
 import type { OutstandingItem } from "../job/recovery.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionSchema } from "./schema.js"
+import { SessionMessageTable } from "./sql.js"
 
 export type Lookup = {
   readonly get: (
     sessionID: SessionSchema.ID,
   ) => Effect.Effect<
     {
-      readonly parentID?: SessionSchema.ID
-      readonly agent?: string
-      readonly title?: string
+        readonly parentID?: SessionSchema.ID
+        readonly agent?: string
+        readonly title?: string
+        readonly outcome?: "succeeded" | "failed" | "interrupted"
+        readonly time?: { readonly idle?: DateTime.DateTime }
     } | undefined
   >
 }
@@ -181,12 +185,41 @@ export const pendingInbox = Effect.fn("SessionBackground.pendingInbox")(function
     for (const child of children) if (!seen.has(child.id)) queue.push(child.id)
   }
   const rows = yield* SessionInbox.listPromotable(db, sessionIDs)
-  return rows.map(
-    (row): PendingInbox => ({
-      sessionID: row.sessionID,
-      type: row.type,
-      delivery: row.delivery,
+  const idleRows = yield* db
+    .select({ sessionID: SessionMessageTable.session_id, seq: SessionMessageTable.seq })
+    .from(SessionMessageTable)
+    .where(and(inArray(SessionMessageTable.session_id, sessionIDs), eq(SessionMessageTable.type, "idle")))
+    .orderBy(desc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  const idleSeq = new Map<SessionSchema.ID, number>()
+  for (const row of idleRows) if (!idleSeq.has(row.sessionID)) idleSeq.set(row.sessionID, row.seq)
+  return yield* Effect.filter(rows, (row) =>
+    Effect.map(store.get(row.sessionID), (session) => {
+      // A steer parked before an interrupted child settled cannot wake its ancestor.
+      // Keep queued input and any work admitted after that interruption.
+      if (
+        row.type === "synthetic" &&
+        row.delivery === "steer" &&
+        session?.outcome === "interrupted" &&
+        ((idleSeq.has(row.sessionID) && row.enqueuedSeq <= idleSeq.get(row.sessionID)!) ||
+          (!idleSeq.has(row.sessionID) &&
+            session.time?.idle !== undefined &&
+            row.timeCreated <= DateTime.toEpochMillis(session.time.idle)))
+      )
+        return false
+      return true
     }),
+  ).pipe(
+    Effect.map((filtered) =>
+      filtered.map(
+        (row): PendingInbox => ({
+          sessionID: row.sessionID,
+          type: row.type,
+          delivery: row.delivery,
+        }),
+      ),
+    ),
   )
 })
 
