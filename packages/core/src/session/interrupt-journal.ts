@@ -10,6 +10,7 @@ export type Admission = {
   readonly check: Effect.Effect<boolean>
   readonly commit: () => Effect.Effect<void>
   readonly signal: Effect.Effect<void>
+  readonly priorPrompts?: ReadonlySet<SessionMessage.ID>
 }
 const Record = Schema.Struct({
   id: Schema.String,

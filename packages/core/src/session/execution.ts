@@ -43,6 +43,8 @@ export interface Interface {
    */
   readonly periodStartSeq: (sessionID: SessionSchema.ID) => Effect.Effect<number | undefined>
   readonly bindJob: (sessionID: SessionSchema.ID, generation: string) => Effect.Effect<void>
+  readonly bindPrompt?: (generation: string, promptID: SessionMessage.ID) => Effect.Effect<void>
+  readonly releaseGeneration?: (generation: string) => Effect.Effect<void>
   /**
    * Rings the Session's doorbell for newly recorded work, then pokes it. Repeated wakeups may
    * coalesce. Callers whose admission already rang the doorbell in its own transaction poke instead.
@@ -124,6 +126,7 @@ export const layer = Layer.effect(
     const inbox = yield* SessionInbox.Service
     const scope = yield* Effect.scope
     const journal = yield* SessionInterruptJournal.make(yield* KV.Service)
+    const generationPrompts = new Map<string, Set<SessionMessage.ID>>()
     const db = (yield* Database.Service).db
     const logLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
@@ -448,6 +451,16 @@ export const layer = Layer.effect(
         const current = yield* jobs.currentGeneration(sessionID, generation)
         if (current?.running) subagentReport.bind(sessionID, startedSeq, current.generation)
       }),
+      bindPrompt: (generation, promptID) =>
+        Effect.sync(() => {
+          const ids = generationPrompts.get(generation)
+          if (ids) ids.add(promptID)
+          else generationPrompts.set(generation, new Set([promptID]))
+        }),
+      releaseGeneration: (generation) =>
+        Effect.sync(() => {
+          generationPrompts.delete(generation)
+        }),
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           const captured = yield* coordinator.capture(sessionID)
@@ -563,6 +576,7 @@ export const layer = Layer.effect(
       recoveryAdmission: (sessionID, boundaryID, owner) => Effect.sync(() => {
         const attempt = journal.get(sessionID)
         if (!attempt || attempt.record.boundaryID !== boundaryID || attempt.record.pluginID !== owner.pluginID || attempt.record.lifetime !== owner.lifetime) return undefined
+        const prompts = attempt.record.generation === null ? undefined : generationPrompts.get(attempt.record.generation)
         return {
           check: Effect.gen(function* () {
             const info = yield* jobs.get(sessionID)
@@ -570,6 +584,7 @@ export const layer = Layer.effect(
           }),
           commit: () => journal.commit(attempt),
           signal: journal.committed(attempt),
+          ...(prompts === undefined ? {} : { priorPrompts: new Set(prompts) }),
         }
       }),
     })
@@ -606,6 +621,8 @@ export const noop = Service.of({
     silenceIdle: () => Effect.succeed(false),
     periodStartSeq: () => Effect.succeed(undefined),
     bindJob: () => Effect.void,
+    bindPrompt: () => Effect.void,
+    releaseGeneration: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
     recover: () => Effect.succeed(false),

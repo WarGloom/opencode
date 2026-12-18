@@ -265,6 +265,34 @@ describe("subagent admission lifecycle", () => {
     expect(synthetic.map((message) => message.type === "synthetic" && message.text)).toEqual([expect.stringContaining("descendant result"), "recovery"])
   }))
 
+  it.live("preserves a prior generation-owned steer before a recovered continuation", () => Effect.gen(function* () {
+    const { sessions, host, input, parent, llm } = yield* admissionFixture
+    yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+    const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "recover-steer-first", target: { kind: "create" } })
+    const primary = yield* llm.gate()
+    yield* Effect.addFinalizer(() => primary.release)
+    const started = yield* host.experimental.subagent.start({ admissionID: prepared.admissionID, prompt: { text: "initial" }, delivery: "queue", mode: "background", completion: "none" })
+    if (!started.run) throw new Error("Native start omitted its run")
+    const run = started.run
+    yield* primary.started.pipe(Effect.timeout("2 seconds"))
+    const followUp = yield* host.experimental.subagent.prepare({ ...input, admissionID: "recover-steer-second", target: { kind: "existing", sessionID: prepared.childSessionID } })
+    const steered = yield* host.experimental.subagent.start({ admissionID: followUp.admissionID, prompt: { text: "steer before stall" }, delivery: "steer", mode: "background", completion: "none" })
+    expect(steered.run).toEqual(run)
+    const fallback = yield* llm.gate()
+    yield* Effect.addFinalizer(() => fallback.release)
+    const owner = { pluginID: "lifetime-owner", lifetime: "pending-steer" }
+    expect(yield* sessions.recover({ sessionID: prepared.childSessionID, owner }, (boundaryID) => Effect.gen(function* () {
+      expect(yield* sessions.continueAfterFailure({ sessionID: prepared.childSessionID, boundaryID, id: SessionMessage.ID.create(), text: "recovery", recovery: owner })).toBe("admitted")
+      return true
+    }))).toBe(true)
+    yield* fallback.started.pipe(Effect.timeout("2 seconds"))
+    yield* fallback.release
+    expect((yield* host.experimental.subagent.wait({ run }).pipe(Effect.timeout("2 seconds"))).receipt).toMatchObject({ status: "completed", run })
+    const context = yield* sessions.context(prepared.childSessionID)
+    const trailing = context.filter((message) => message.type === "user" || message.type === "synthetic").map((message) => message.text)
+    expect(trailing).toEqual(["initial", "steer before stall", "recovery"])
+  }))
+
   it.live("reports the outcome of a continuation that runs after the delegated run failed", () => Effect.gen(function* () {
     // given
     const { sessions, host, input, parent, llm } = yield* admissionFixture
@@ -295,7 +323,7 @@ describe("subagent admission lifecycle", () => {
     expect(final.receipt).toMatchObject({ status: "completed", run: started.run, output: "Review complete" })
   }))
 
-  for (const scenario of ["ordinary", "cancel", "dispose", "decline", "throw", "stale", "newer", "public-spoof", "pending-user", "late-report", "queued-report"] as const) {
+  for (const scenario of ["ordinary", "cancel", "dispose", "decline", "throw", "stale", "newer", "public-spoof", "pending-user", "late-report", "late-steer", "queued-report", "queued-steer"] as const) {
     it.live(`terminates the original delegated generation after ${scenario} without delayed revival`, () => Effect.gen(function* () {
       const { sessions, host, input, parent, llm } = yield* admissionFixture
       yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
@@ -314,7 +342,11 @@ describe("subagent admission lifecycle", () => {
       }
       if (scenario === "pending-user") yield* sessions.prompt({ sessionID: prepared.childSessionID, text: "user input", resume: false })
       if (scenario === "queued-report") yield* sessions.report({ sessionID: prepared.childSessionID, text: "queued report", delivery: "queue", resume: false })
-      const newer = scenario === "newer" ? yield* llm.gate() : undefined
+      if (scenario === "queued-steer") {
+        const queued = yield* host.experimental.subagent.prepare({ ...input, admissionID: `${scenario}-queued`, target: { kind: "existing", sessionID: prepared.childSessionID } })
+        yield* host.experimental.subagent.start({ admissionID: queued.admissionID, prompt: { text: "queued follow-up" }, delivery: "queue", mode: "background", completion: "none" })
+      }
+      const newer = scenario === "newer" || scenario === "late-steer" ? yield* llm.gate() : undefined
       if (newer) yield* Effect.addFinalizer(() => newer.release)
       const owner = { pluginID: "lifetime-owner", lifetime: scenario }
       if (scenario === "ordinary") {
@@ -328,7 +360,12 @@ describe("subagent admission lifecycle", () => {
           if (scenario === "dispose") yield* sessions.closeRecovery(owner)
           if (scenario === "stale") yield* sessions.synthetic({ sessionID: prepared.childSessionID, text: "newer input", resume: false })
           if (scenario === "late-report") yield* sessions.report({ sessionID: prepared.childSessionID, text: "later report", resume: false })
-          if (newer) {
+          if (scenario === "late-steer") {
+            const late = yield* host.experimental.subagent.prepare({ ...input, admissionID: `${scenario}-follow-up`, target: { kind: "existing", sessionID: prepared.childSessionID } })
+            yield* host.experimental.subagent.start({ admissionID: late.admissionID, prompt: { text: "late steer" }, delivery: "steer", mode: "background", completion: "none" })
+            if (newer) yield* newer.started.pipe(Effect.timeout("2 seconds"))
+          }
+          if (scenario === "newer" && newer) {
             yield* sessions.synthetic({ sessionID: prepared.childSessionID, text: "newer execution" })
             yield* newer.started.pipe(Effect.timeout("2 seconds"))
           }
