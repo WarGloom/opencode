@@ -74,6 +74,7 @@ export function host(overrides: Overrides = {}): Plugin.Context {
         activate: () => Effect.die("unused experimental.skill.activate"),
         activations: () => Effect.die("unused experimental.skill.activations"),
         activation: () => Effect.die("unused experimental.skill.activation"),
+        list: () => Effect.die("unused experimental.skill.list"),
       },
       formatter: { file: () => Effect.die("unused experimental.formatter.file") },
       variant: { resolve: () => Effect.die("unused experimental.variant.resolve") },

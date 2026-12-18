@@ -50,8 +50,14 @@ export interface SkillActivationInput {
   readonly resume?: boolean
 }
 
+export interface SkillListFilter {
+  readonly sessionID?: Session.ID
+  readonly agent?: Agent.ID
+}
+
 export interface ExperimentalSkillDomain {
   readonly activate: (input: SkillActivationInput) => Effect.Effect<SessionMessage.SkillActivation, unknown>
   readonly activations: (input: { readonly sessionID: Session.ID }) => Effect.Effect<readonly SessionMessage.SkillActivation[], unknown>
   readonly activation: (input: { readonly sessionID: Session.ID; readonly skillID: Skill.ID }) => Effect.Effect<SessionMessage.SkillActivation, unknown>
+  readonly list: (input?: SkillListFilter) => Effect.Effect<readonly Skill.Info[], unknown>
 }
