@@ -117,7 +117,7 @@ const permissionLayer = Layer.succeed(
 )
 
 export const makePluginTestLayer = (
-  permission = permissionLayer,
+  permission: Layer.Layer<Permission.Service> | null = permissionLayer,
   generate = generateLayer,
   replacements: LayerNode.Replacements = [],
 ) =>
@@ -193,7 +193,7 @@ export const makePluginTestLayer = (
       Config.node.replace(configLayer),
       Mcp.node.replace(emptyMcpLayer),
       Generate.node.replace(generate),
-      Permission.node.replace(permission),
+      ...(permission === null ? [] : [Permission.node.replace(permission)]),
       offlineModels,
       ...replacements,
     ],

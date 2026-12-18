@@ -26,6 +26,7 @@ import { IntegrationConnection } from "../integration/connection.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
 import { LocationServiceMap } from "../location-service-map.js"
+import { ManagedPolicy } from "../managed-policy.js"
 import { Model } from "../model.js"
 import { Mcp } from "../mcp/index.js"
 import { Session } from "../session.js"
@@ -170,6 +171,55 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
 
   const decodeWorktree = Schema.decodeUnknownEffect(Worktree.Info)
   const decodeWorktrees = Schema.decodeUnknownEffect(Schema.Array(Worktree.ListEntry))
+
+  const evaluateSkillOptions = yield* Permission.evaluateOptions
+  const filterSkillsAt = (
+    services: {
+      readonly skill: Skill.Interface
+      readonly agents: Agent.Interface
+      readonly config: Config.Interface
+      readonly permission: Permission.Interface
+      readonly options: Permission.EvaluateOptions | undefined
+    },
+    session: Session.Info | undefined,
+    agentID: Agent.ID | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const catalog = yield* services.skill.list()
+      if (session === undefined && agentID === undefined) return catalog
+      const agent = yield* services.agents.resolve(agentID ?? session?.agent)
+      const base = Permission.Policy.fromRules(
+        agent?.permissions ?? Permission.missingAgentPermissions,
+        session?.permissions ?? [],
+      )
+      const statements = ManagedPolicy.statements(yield* services.config.entries())
+      const result: Skill.Info[] = []
+      for (const item of Skill.available(catalog, base)) {
+        const approval = yield* services.skill.approval(item.id)
+        if (Permission.Policy.evaluateAll(base, "skill", approval.resources, services.options) === "deny") continue
+        if (
+          ManagedPolicy.toolPolicy(statements, { action: "skill", resources: approval.resources }, services.options)
+            ?.effect === "deny"
+        )
+          continue
+        if (session !== undefined) {
+          const denied = yield* services.permission
+            .assertNotDenied({
+              sessionID: session.id,
+              ...(agentID === undefined ? {} : { agent: agentID }),
+              action: "skill",
+              resources: approval.resources,
+            })
+            .pipe(
+              Effect.as(false),
+              Effect.catchTag("Permission.BlockedError", () => Effect.succeed(true)),
+            )
+          if (denied) continue
+        }
+        result.push(item)
+      }
+      return result
+    })
 
   const listAgents = Effect.fn("PluginHost.listAgents")((ref: Location.Ref) =>
     atLocation(
@@ -334,6 +384,41 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         }),
         activations: (input) => sessions.skillActivations(input),
         activation: (input) => sessions.skillActivation(input),
+        list: (input) =>
+          Effect.gen(function* () {
+            const agentID = input?.agent === undefined ? undefined : Agent.ID.make(input.agent)
+            if (input?.sessionID === undefined)
+              return yield* filterSkillsAt(
+                { skill, agents, config, permission, options: evaluateSkillOptions },
+                undefined,
+                agentID,
+              )
+            const session = yield* sessions.get(Session.ID.make(input.sessionID))
+            if (isCurrentLocation(session.location))
+              return yield* filterSkillsAt(
+                { skill, agents, config, permission, options: evaluateSkillOptions },
+                session,
+                agentID,
+              )
+            return yield* Effect.gen(function* () {
+              const targetSkill = yield* Skill.Service
+              const targetAgents = yield* Agent.Service
+              const targetConfig = yield* Config.Service
+              const targetPermission = yield* Permission.Service
+              const targetOptions = yield* Permission.evaluateOptions
+              return yield* filterSkillsAt(
+                {
+                  skill: targetSkill,
+                  agents: targetAgents,
+                  config: targetConfig,
+                  permission: targetPermission,
+                  options: targetOptions,
+                },
+                session,
+                agentID,
+              )
+            }).pipe(Effect.provide(locations.get(session.location)))
+          }),
       },
       formatter: {
         file: (input) => Effect.gen(function* () {
