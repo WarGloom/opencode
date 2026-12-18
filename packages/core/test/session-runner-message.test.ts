@@ -1087,6 +1087,101 @@ Earlier work
     ])
   })
 
+  test("omits only opaque encrypted reasoning on clean empty final_answer stops", () => {
+    const turn = (
+      value: string,
+      content: SessionMessage.Assistant["content"],
+      finish: SessionMessage.Assistant["finish"] = "stop",
+    ) =>
+      SessionMessage.Assistant.make({
+        id: id(value),
+        type: "assistant",
+        agent: build,
+        model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+        content,
+        finish,
+        time: { created, completed: created },
+      })
+    const enc = (itemId: string, content: string | null, text = "") =>
+      SessionMessage.AssistantReasoning.make({
+        type: "reasoning",
+        text,
+        native: { itemId, reasoningEncryptedContent: content },
+      })
+    const finalText = (text: string) =>
+      SessionMessage.AssistantText.make({ type: "text", text, native: { phase: "final_answer" } })
+    const emptyFinal = finalText("")
+    const replayed = toLLMMessages(
+      [
+        turn("mixed", [
+          enc("rs_drop", "enc_drop"),
+          enc("rs_split", null, "Summary"),
+          enc("rs_split", "enc_split"),
+          emptyFinal,
+        ]),
+        turn("all-opaque", [enc("rs_1", "enc_1"), enc("rs_2", null), emptyFinal]),
+        turn("mixed-signed", [
+          SessionMessage.AssistantReasoning.make({
+            type: "reasoning",
+            text: "",
+            native: { itemId: "rs_sig", reasoningEncryptedContent: "enc_sig", signature: "sig_1" },
+          }),
+          enc("rs_sig", "enc_sig_sibling"),
+          emptyFinal,
+        ]),
+        turn("ws-final", [enc("rs_ws", "enc_ws"), finalText(" ")]),
+        turn("pure", [enc("rs_pure", "enc_pure")]),
+        turn("length", [enc("rs_len", "enc_len"), emptyFinal], "length"),
+        turn("answered", [enc("rs_ans", "enc_ans"), finalText("Done")]),
+        turn("tool", [
+          enc("rs_tool", "enc_tool"),
+          SessionMessage.AssistantTool.make({
+            type: "tool",
+            id: "call_1",
+            name: "read",
+            state: SessionMessage.ToolStateCompleted.make({
+              status: "completed",
+              input: {},
+              content: [{ type: "text", text: "ok" }],
+            }),
+            time: { created, ran: created, completed: created },
+          }),
+          emptyFinal,
+        ]),
+      ],
+      model,
+    )
+    const assistants = replayed.filter((message) => message.role === "assistant")
+    expect(assistants.find((message) => message.id === id("mixed"))?.content).toEqual([
+      { type: "reasoning", text: "Summary", native: { provider: { itemId: "rs_split", reasoningEncryptedContent: null } } },
+      { type: "reasoning", text: "", native: { provider: { itemId: "rs_split", reasoningEncryptedContent: "enc_split" } } },
+    ])
+    expect(assistants.find((message) => message.id === id("mixed-signed"))?.content).toEqual([
+      {
+        type: "reasoning",
+        text: "",
+        native: { provider: { itemId: "rs_sig", reasoningEncryptedContent: "enc_sig", signature: "sig_1" } },
+      },
+      { type: "reasoning", text: "", native: { provider: { itemId: "rs_sig", reasoningEncryptedContent: "enc_sig_sibling" } } },
+    ])
+    const encryptedTurnIDs = assistants
+      .filter((message) =>
+        message.content.some(
+          (part) => part.type === "reasoning" && part.native?.provider?.reasoningEncryptedContent !== undefined,
+        ),
+      )
+      .map((message) => message.id)
+    expect(encryptedTurnIDs).toEqual([
+      id("mixed"),
+      id("mixed-signed"),
+      id("ws-final"),
+      id("pure"),
+      id("length"),
+      id("answered"),
+      id("tool"),
+    ])
+  })
+
   test("replays flat state under an OpenCode hosted model's route key", () => {
     const opencode = Model.Ref.make({ id: Model.ID.make("claude-fable-5"), providerID: Provider.ID.opencode })
     const messages = toLLMMessages(

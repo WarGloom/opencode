@@ -240,6 +240,15 @@ const toolResult = (tool: SessionMessage.AssistantTool, native: NativeMetadata |
 const ranTool = (item: SessionMessage.AssistantContent) =>
   item.type === "tool" && (item.time.ran !== undefined || item.state.status === "completed")
 
+const isPureEncryptedNative = (
+  native: SessionMessage.Native | undefined,
+): native is { readonly itemId: string; readonly reasoningEncryptedContent: string | null } =>
+  native !== undefined &&
+  Object.keys(native).length === 2 &&
+  typeof native.itemId === "string" &&
+  native.itemId.length > 0 &&
+  (typeof native.reasoningEncryptedContent === "string" || native.reasoningEncryptedContent === null)
+
 const assistant = (
   message: SessionMessage.Assistant,
   model: Model.Ref,
@@ -273,6 +282,23 @@ const assistant = (
           (item.state.status === "error" && item.state.error.type.startsWith("tool.input")),
       )
     : kept
+  const emptyFinalStop =
+    !cut &&
+    message.finish === "stop" &&
+    items.some((item) => item.type === "text" && item.text === "" && item.native?.phase === "final_answer") &&
+    !items.some((item) => item.type === "tool" || (item.type === "text" && item.text !== ""))
+  const keptReasoningItemIDs = emptyFinalStop
+    ? new Set(
+        items.flatMap((item) =>
+          item.type === "reasoning" &&
+          typeof item.native?.itemId === "string" &&
+          item.native.itemId.length > 0 &&
+          (item.text !== "" || !isPureEncryptedNative(item.native))
+            ? [item.native.itemId]
+            : [],
+        ),
+      )
+    : undefined
   const content = items.flatMap((item, index): Array<AssistantMessage["content"][number]> => {
     if (item.type === "text")
       return [
@@ -289,6 +315,13 @@ const assistant = (
         !items
           .slice(index + 1)
           .some((after) => after.type === "tool" || (after.type === "text" && after.text.trim() !== ""))
+      )
+        return []
+      if (
+        keptReasoningItemIDs !== undefined &&
+        item.text === "" &&
+        isPureEncryptedNative(item.native) &&
+        !keptReasoningItemIDs.has(item.native.itemId)
       )
         return []
       return canReplay
