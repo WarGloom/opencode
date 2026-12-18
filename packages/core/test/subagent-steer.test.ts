@@ -156,4 +156,22 @@ describe("join-only subagent steer", () => {
     expect(yield* sessions.inbox(steer.run.childSessionID)).toEqual([])
     expect((yield* sessions.context(steer.run.childSessionID)).filter((item) => item.type === "user").map((item) => item.text)).toEqual(["original work"])
   }))
+
+  admissionTests.live("preserves a prior join-only steer before a recovered continuation", () => Effect.gen(function* () {
+    const { host, steer, sessions, llm } = yield* runningAdmission
+    expect(yield* host.experimental.subagent.steer(steer)).toMatchObject({ kind: "joined-existing-run", run: steer.run })
+    const fallback = yield* llm.gate()
+    yield* Effect.addFinalizer(() => fallback.release)
+    const owner = { pluginID: "lifetime-owner", lifetime: "join-steer-recovery" }
+    expect(yield* sessions.recover({ sessionID: steer.run.childSessionID, owner }, (boundaryID) => Effect.gen(function* () {
+      expect(yield* sessions.continueAfterFailure({ sessionID: steer.run.childSessionID, boundaryID, id: SessionMessage.ID.create(), text: "recovery", recovery: owner })).toBe("admitted")
+      return true
+    }))).toBe(true)
+    yield* fallback.started.pipe(Effect.timeout("2 seconds"))
+    yield* fallback.release
+    expect((yield* host.experimental.subagent.wait({ run: steer.run }).pipe(Effect.timeout("2 seconds"))).receipt).toMatchObject({ status: "completed", run: steer.run })
+    const context = yield* sessions.context(steer.run.childSessionID)
+    const trailing = context.filter((item) => item.type === "user" || item.type === "synthetic").map((item) => item.text)
+    expect(trailing).toEqual(["original work", "clarification", "recovery"])
+  }))
 })

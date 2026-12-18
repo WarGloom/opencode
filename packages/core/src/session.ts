@@ -687,6 +687,7 @@ const layer = Layer.effect(
               outcomes: attempt ? ["failed", "interrupted"] : input.outcomes,
               authority: attempt?.check,
               pending: attempt ? "prior-reports" : "none",
+              priorPrompts: attempt?.priorPrompts,
               commit: attempt ? () => attempt.commit().pipe(Effect.andThen(store.claim(input.sessionID))) : undefined,
               admitted: Effect.gen(function* () {
                 if (!(yield* result.get(input.sessionID).pipe(Effect.orDie)).revert) yield* execution.wake(input.sessionID)
