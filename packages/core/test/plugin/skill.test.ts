@@ -1,3 +1,9 @@
+import { Agent } from "@opencode/core/agent"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
+import { PluginPromise } from "@opencode/core/plugin/promise"
+import { AbsolutePath } from "@opencode/core/schema"
+import { makePluginTestLayer } from "./fixture"
 import { describe, expect } from "bun:test"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
@@ -135,6 +141,129 @@ describe("SkillPlugin.Plugin", () => {
       )
       const opencode = (yield* skill.list()).find((item) => item.id === "opencode")
       expect(opencode?.content).toContain("opencode://")
+    }),
+  )
+})
+
+const hostIt = testEffect(makePluginTestLayer(null))
+const skillEntry = (id: string, name = id) =>
+  Skill.Info.make({
+    id: Skill.ID.make(id),
+    name: Skill.Name.make(name),
+    description: `Guidance for ${name}`,
+    path: AbsolutePath.make(`/skills/${id}/SKILL.md`),
+    content: `# ${name}`,
+  })
+
+describe("PluginHost experimental.skill.list", () => {
+  hostIt.live("filters skills by agent rules, session grants, managed policy, and evaluate hooks", () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      const skills = yield* Skill.Service
+      const configTest = yield* Config.Test
+      const plugins = yield* Plugin.Service
+      const context = yield* PluginHost.make(plugins, "test")
+
+      const parentAgent = Agent.ID.make("parent-actor")
+      const childAgent = Agent.ID.make("child-actor")
+      yield* agents.transform((editor) => {
+        editor.update(parentAgent, (agent) => {
+          agent.permissions.push(
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "skill", resource: "wiki-*", effect: "deny" },
+            { action: "skill", resource: "ask-skill", effect: "ask" },
+            { action: "skill", resource: "browser", effect: "deny" },
+          )
+        })
+        editor.update(childAgent, (agent) => {
+          agent.permissions.push(
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "skill", resource: "child-denied", effect: "deny" },
+            { action: "skill", resource: "browser", effect: "deny" },
+          )
+        })
+      })
+
+      yield* skills.transform((editor) => {
+        editor.add(skillEntry("allowed", "Allowed"))
+        editor.add(skillEntry("ask-skill", "Ask Skill"))
+        editor.add(skillEntry("browser", "Browser"))
+        editor.add(skillEntry("wiki-secret", "Wiki Secret"))
+        editor.add(skillEntry("child-denied", "Child Denied"))
+        editor.add(skillEntry("managed-denied", "Managed Denied"))
+        editor.add(skillEntry("hook-denied", "Hook Denied"))
+      })
+
+      yield* configTest.setEntries([
+        new Document({
+          type: "document",
+          info: new Info({
+            policies: [{ action: "tool.use", resource: "skill:managed-denied", effect: "deny" }],
+          }),
+        }),
+      ])
+
+      yield* context.permission.hook("evaluate", (event) => {
+        if (event.action === "skill" && event.resources.includes("hook-denied")) {
+          event.effect = "deny"
+        }
+        return Effect.void
+      })
+
+      const unattached = yield* context.session.create({ agent: parentAgent })
+      const attached = yield* context.session.create({
+        agent: parentAgent,
+        permissions: [{ action: "skill", resource: "browser", effect: "allow" }],
+      })
+
+      const ids = (list: readonly Skill.Info[]) => list.map((item) => String(item.id)).toSorted()
+
+      // No filter returns the catalog unchanged.
+      const unfiltered = yield* context.experimental.skill.list()
+      expect(ids(unfiltered)).toEqual([
+        "allowed",
+        "ask-skill",
+        "browser",
+        "child-denied",
+        "hook-denied",
+        "managed-denied",
+        "wiki-secret",
+      ])
+
+      // Unattached parent omits static denies, managed deny, and evaluate-hook deny, while keeping ask.
+      const forUnattachedParent = yield* context.experimental.skill.list({
+        sessionID: unattached.id,
+        agent: parentAgent,
+      })
+      expect(ids(forUnattachedParent)).toEqual(["allowed", "ask-skill", "child-denied"])
+
+      // Attached session grant overrides agent browser deny for that session only.
+      const forAttachedParent = yield* context.experimental.skill.list({
+        sessionID: attached.id,
+        agent: parentAgent,
+      })
+      expect(ids(forAttachedParent)).toEqual(["allowed", "ask-skill", "browser", "child-denied"])
+
+      // Agent-only filter (unborn child session) still omits browser, child-denied, and managed-denied.
+      const forChildOnly = yield* context.experimental.skill.list({ agent: childAgent })
+      expect(ids(forChildOnly)).toEqual(["allowed", "ask-skill", "hook-denied", "wiki-secret"])
+
+      // Unknown agent fails closed.
+      const forUnknown = yield* context.experimental.skill.list({ agent: Agent.ID.make("missing-agent") })
+      expect(forUnknown).toEqual([])
+
+      // Promise plugins receive the same filtered and unfiltered results.
+      let promiseUnfiltered: readonly Skill.Info[] = []
+      let promiseFiltered: readonly Skill.Info[] = []
+      yield* PluginPromise.fromPromise({
+        id: "test.skill-list",
+        async setup(ctx) {
+          promiseUnfiltered = await ctx.experimental.skill.list()
+          promiseFiltered = await ctx.experimental.skill.list({ sessionID: unattached.id, agent: parentAgent })
+        },
+      }).effect(context)
+      expect(ids(promiseUnfiltered)).toEqual(ids(unfiltered))
+      expect(ids(promiseFiltered)).toEqual(["allowed", "ask-skill", "child-denied"])
     }),
   )
 })

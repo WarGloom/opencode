@@ -441,6 +441,7 @@ export function fromPromise(plugin: Plugin) {
               activate: (input) => run(host.experimental.skill.activate(input)),
               activations: (input) => run(host.experimental.skill.activations(input)),
               activation: (input) => run(host.experimental.skill.activation(input)),
+              list: (input) => run(host.experimental.skill.list(input)),
             },
             formatter: { file: (input) => run(host.experimental.formatter.file(input)) },
             variant: { resolve: (input) => run(host.experimental.variant.resolve(input)) },
