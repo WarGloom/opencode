@@ -308,6 +308,7 @@ const make = Effect.gen(function* () {
       const entry = admitted.get(recovery.generation)
       if (entry) entry.ids.add(item.id)
       else admitted.set(recovery.generation, { sessionID: recovery.childSessionID, ids: new Set([item.id]) })
+      yield* execution.bindPrompt?.(recovery.generation, item.id) ?? Effect.void
     }
   })
   const current = Effect.fn(function* (childSessionID: Session.ID) {
@@ -364,9 +365,11 @@ const make = Effect.gen(function* () {
         if (entry === undefined) return Effect.succeed(undefined)
         admitted.delete(generation)
         const done = Deferred.makeUnsafe<string | undefined>()
+        const release = execution.releaseGeneration?.(generation) ?? Effect.void
         closing.set(generation, done)
         // Whatever the cancel's exit, the waiters get an answer: an interrupt cause never reaches them.
-        return cancelUnread(entry).pipe(
+        return release.pipe(
+          Effect.andThen(cancelUnread(entry)),
           Effect.onExit((exit) => Deferred.succeed(done, Exit.isSuccess(exit) ? exit.value : undefined)),
         )
       }),
@@ -380,7 +383,10 @@ const make = Effect.gen(function* () {
       admitted.set(info.generation, { sessionID: recovery.childSessionID, ids: new Set([promptID]) })
     else entry.ids.add(promptID)
     const live = yield* jobs.get(recovery.childSessionID)
-    if (!closing.has(info.generation) && live?.generation === info.generation && live.status === "running") return
+    if (!closing.has(info.generation) && live?.generation === info.generation && live.status === "running") {
+      yield* execution.bindPrompt?.(info.generation, promptID) ?? Effect.void
+      return
+    }
     const registered = admitted.get(info.generation)
     registered?.ids.delete(promptID)
     if (registered?.ids.size === 0) admitted.delete(info.generation)
@@ -703,11 +709,15 @@ const make = Effect.gen(function* () {
               closes && waited.info !== undefined ? reportUndelivered(recovery, waited.info) : Effect.void,
             ),
             Effect.tap(() =>
-              Effect.sync(() => {
-                ending.delete(info.generation)
-                revisions.delete(info.generation)
-                watched.delete(info.generation)
-              }),
+              (execution.releaseGeneration?.(info.generation) ?? Effect.void).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    ending.delete(info.generation)
+                    revisions.delete(info.generation)
+                    watched.delete(info.generation)
+                  }),
+                ),
+              ),
             ),
             Effect.forkIn(scope, { startImmediately: true }),
           )
@@ -735,6 +745,7 @@ const make = Effect.gen(function* () {
         closing.has(info.generation)
       )
         return false
+      yield* execution.bindPrompt?.(info.generation, promptID) ?? Effect.void
       yield* publish
       if (admitted.get(info.generation)?.ids.has(promptID)) return true
       revisions.set(info.generation, (revisions.get(info.generation) ?? 0) + 1)

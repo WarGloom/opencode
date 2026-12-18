@@ -375,6 +375,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly model?: Model.Ref
     readonly outcomes?: ReadonlyArray<"succeeded" | "failed" | "interrupted">
     readonly pending?: "none" | "prior-reports"
+    readonly priorPrompts?: ReadonlySet<SessionMessage.ID>
     readonly authority?: Effect.Effect<boolean>
     readonly commit?: () => Effect.Effect<void>
     readonly admitted?: Effect.Effect<void>
@@ -406,10 +407,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
                   if (
                     pending.some(
                       (row) =>
-                        row.type !== "synthetic" ||
                         row.delivery !== "steer" ||
                         row.enqueued_seq >= boundary ||
-                        !["subagent-report", "codemode"].includes(decodeSynthetic(row.payload).origin ?? ""),
+                        !(
+                          (row.type === "synthetic" &&
+                            ["subagent-report", "codemode"].includes(decodeSynthetic(row.payload).origin ?? "")) ||
+                          (row.type === "user" && (input.priorPrompts?.has(row.id) ?? false))
+                        ),
                     )
                   )
                     return undefined

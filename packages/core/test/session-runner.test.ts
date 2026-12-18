@@ -1535,6 +1535,93 @@ describe("SessionRunnerLLM", () => {
     expect(inbox.filter((item) => item.id === noticeID)).toHaveLength(1)
   })
 
+  scenario("admits a prior generation-owned steer before the interrupted boundary and rejects unowned, queued, or late steers", function* (s) {
+    const ownedID = SessionMessage.ID.create()
+    const unownedID = SessionMessage.ID.create()
+    const lateID = SessionMessage.ID.create()
+    const queuedID = SessionMessage.ID.create()
+    yield* s.runPrompt("Start")
+    yield* s.sessionInbox.admit({
+      id: ownedID,
+      sessionID,
+      item: { type: "user", delivery: "steer", payload: { text: "owned steer" } },
+    })
+    yield* s.bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" })
+    const [boundary] = yield* s.session.messages({ sessionID, order: "desc", limit: 1 })
+    if (boundary?.type !== "idle" || boundary.outcome !== "interrupted") throw new Error("Expected an interrupted idle")
+
+    // Unowned user steer is still stale.
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary.id,
+        id: SessionMessage.ID.create(),
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+        priorPrompts: new Set([unownedID]),
+      }),
+    ).toBe("stale")
+
+    // Owned steer before the boundary is admitted.
+    const continuationID = SessionMessage.ID.create()
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary.id,
+        id: continuationID,
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+        priorPrompts: new Set([ownedID]),
+      }),
+    ).toBe("admitted")
+    const inbox = yield* s.inbox
+    expect(inbox.map((item) => item.id)).toEqual([ownedID, continuationID])
+    yield* s.sessionInbox.cancel({ sessionID, id: continuationID })
+    yield* s.sessionInbox.cancel({ sessionID, id: ownedID })
+
+    // Owned steer enqueued after the boundary is stale.
+    yield* s.sessionInbox.admit({
+      id: lateID,
+      sessionID,
+      item: { type: "user", delivery: "steer", payload: { text: "late steer" } },
+    })
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary.id,
+        id: SessionMessage.ID.create(),
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+        priorPrompts: new Set([lateID]),
+      }),
+    ).toBe("stale")
+    yield* s.sessionInbox.cancel({ sessionID, id: lateID })
+
+    // Owned queued prompt (even with delivery queue) is stale.
+    yield* s.sessionInbox.admit({
+      id: queuedID,
+      sessionID,
+      item: { type: "user", delivery: "queue", payload: { text: "queued prompt" } },
+    })
+    yield* s.bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" })
+    const [boundary2] = yield* s.session.messages({ sessionID, order: "desc", limit: 1 })
+    if (boundary2?.type !== "idle" || boundary2.outcome !== "interrupted") throw new Error("Expected an interrupted idle")
+    expect(
+      yield* s.sessionInbox.admitAfter({
+        sessionID,
+        boundaryID: boundary2.id,
+        id: SessionMessage.ID.create(),
+        text: "Continue",
+        outcomes: ["interrupted"],
+        pending: "prior-reports",
+        priorPrompts: new Set([queuedID]),
+      }),
+    ).toBe("stale")
+  })
+
   scenario("admits an interrupted idle only when the caller accepts interrupted outcomes", function* (s) {
     yield* s.llm.push(TestLLM.text("Done", "text-before-interrupt"))
     const boundaryID = yield* endedExecution(s, "interrupted")

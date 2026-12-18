@@ -18,6 +18,7 @@ import { Node } from "@opencode/util/effect/app-node"
 import { Job } from "../job.js"
 import { Session } from "../session.js"
 import { SessionDrain } from "./drain.js"
+import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentAdmission } from "./subagent-admission.js"
 import { SubagentAdmissionSkills } from "./subagent-admission-skills.js"
@@ -53,6 +54,7 @@ export const make = Effect.gen(function* () {
   const authorization = yield* SubagentAdmission.Service
   const sessions = yield* Session.Service
   const inbox = yield* SessionInbox.Service
+  const execution = yield* SessionExecution.Service
   const jobs = yield* Job.Service
   const drains = yield* SessionDrain.Service
   const subagents = yield* SubagentJob.Service
@@ -106,6 +108,7 @@ export const make = Effect.gen(function* () {
     if (entry.start === undefined || entry.generation === undefined) return SubagentAdmission.receipt(entry)
     yield* authorization.check(entry, phase)
     const start = entry.start
+    if (start.delivery === "steer") yield* execution.bindPrompt?.(entry.generation, start.promptID) ?? Effect.void
     yield* sessions.prompt({
       sessionID: entry.childSessionID,
       id: start.promptID,
@@ -401,6 +404,7 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.lo
     SubagentAdmission.node,
     Session.node,
     SessionInbox.node,
+    SessionExecution.node,
     Job.node,
     SubagentJob.node,
     SessionDrain.node,
