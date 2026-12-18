@@ -1,7 +1,7 @@
 export * as SessionRunCoordinator from "./run-coordinator.js"
 
 import { withoutParentSpan } from "@opencode/util/observability/tracing"
-import { Deferred, Effect, Exit, Fiber, FiberSet, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, FiberSet, Scope } from "effect"
 import type { Promotable } from "./inbox.js"
 
 /** Serializes execution for each key while allowing different keys to run concurrently. */
@@ -20,7 +20,7 @@ export interface Coordinator<Key, E, Reason = never> {
    */
   readonly run: (key: Key, options?: { readonly continued?: boolean }) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
-  readonly wake: (key: Key, scope?: Promotable) => Effect.Effect<void>
+  readonly wake: (key: Key, options?: Promotable | WakeOptions) => Effect.Effect<void>
   /**
    * Stops the active execution and clears its doorbell. No-op when idle. Resolves once the
    * interruption is accepted, not when cleanup settles: the execution fiber finishes its
@@ -46,11 +46,24 @@ export interface Coordinator<Key, E, Reason = never> {
  * and the idle transition, since those cannot be one atomic step. `done` resolves joiners
  * with this execution's exit.
  */
+export type WakeOptions = {
+  readonly scope?: Promotable
+  readonly reason?: string
+}
+
+type PendingWake = {
+  readonly scope: Promotable
+  readonly reason: string
+}
+
 type Execution<E, Reason> = {
   readonly done: Deferred.Deferred<void, E>
   owner?: Fiber.Fiber<void>
   scope: Promotable
   pendingWake?: Promotable
+  pendingWakes: PendingWake[]
+  /** Counts doorbell rings, so a ring during the post-failure check is not mistaken for the one it checked. */
+  rung: number
   stopping: boolean
   interruptionReason?: Reason
 }
@@ -75,6 +88,23 @@ export const make = <Key, E, Reason = never>(options: {
    * drain and before the execution settles (waiters resolve after it completes).
    */
   readonly settled?: (key: Key, exit: Exit.Exit<void, E>, reason?: Reason) => Effect.Effect<void>
+  /**
+   * Whether the key has work its next drain would deliver. A doorbell rung during an execution that then failed
+   * starts a successor only when this holds, so an empty successor cannot settle over the failure.
+   */
+  readonly owed?: (key: Key, scope: Promotable) => Effect.Effect<boolean>
+  /**
+   * Diagnostic observer for wakes without affecting execution flow:
+   * - `state: "idle"` when a wake starts a run on an idle key (before the first drain),
+   * - `state: "failed"` for each wake recorded during an execution that ended in a non-interruption failure.
+   */
+  readonly onWake?: (input: {
+    readonly key: Key
+    readonly scope: Promotable
+    readonly reason: string
+    readonly state: "idle" | "failed"
+    readonly owed?: boolean
+  }) => Effect.Effect<void>
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
@@ -92,16 +122,19 @@ export const make = <Key, E, Reason = never>(options: {
             if (execution.stopping || execution.pendingWake === undefined) return Effect.void
             execution.scope = execution.pendingWake
             execution.pendingWake = undefined
+            execution.pendingWakes = []
             // Trampoline so drains that complete synchronously cannot grow the stack.
             return Effect.yieldNow.pipe(Effect.andThen(loop(key, execution, false, false)))
           }),
         ),
       )
 
-    const start = (key: Key, force: boolean, scope: Promotable, continued = false) => {
+    const start = (key: Key, force: boolean, scope: Promotable, continued = false, wakeReason?: string) => {
       const execution: Execution<E, Reason> = {
         done: Deferred.makeUnsafe<void, E>(),
         scope,
+        pendingWakes: [],
+        rung: 0,
         stopping: false,
       }
       executions.set(key, execution)
@@ -110,6 +143,13 @@ export const make = <Key, E, Reason = never>(options: {
       // Drains start one tick after wake; callers observe progress through events or run.
       execution.owner = fork(
         Effect.yieldNow.pipe(
+          Effect.andThen(
+            wakeReason !== undefined && options.onWake
+              ? options.onWake({ key, scope, reason: wakeReason, state: "idle" }).pipe(
+                  Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.void)),
+                )
+              : Effect.void,
+          ),
           Effect.andThen(Effect.uninterruptible(options.started?.(key) ?? Effect.void)),
           Effect.andThen(loop(key, execution, force, continued)),
           Effect.onExit((exit) =>
@@ -117,7 +157,44 @@ export const make = <Key, E, Reason = never>(options: {
               execution.owner = undefined
             }).pipe(Effect.andThen(options.settled?.(key, exit, execution.interruptionReason) ?? Effect.void)),
           ),
-          Effect.onExit((exit) => Effect.sync(() => settle(key, execution, exit))),
+          Effect.onExit((exit) => {
+            const failed = Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)
+            const rung = execution.rung
+            const scope = execution.pendingWake
+            const checkedCount = failed && scope !== undefined && options.owed ? execution.pendingWakes.length : 0
+            const check =
+              failed && scope !== undefined && options.owed
+                ? options.owed(key, scope).pipe(Effect.catchCause(() => Effect.succeed(true)))
+                : Effect.succeed(true)
+            return check.pipe(
+              Effect.flatMap((owed) => {
+                const wakes = failed ? execution.pendingWakes.splice(0) : []
+                const onWake = options.onWake
+                const report =
+                  wakes.length > 0 && onWake
+                    ? Effect.forEach(
+                        wakes,
+                        (entry, index) =>
+                          onWake({
+                            key,
+                            scope: entry.scope,
+                            reason: entry.reason,
+                            state: "failed",
+                            owed: index < checkedCount ? owed : undefined,
+                          }).pipe(Effect.catchCause(() => Effect.void)),
+                        { discard: true },
+                      )
+                    : Effect.void
+                return report.pipe(
+                  Effect.map(() => {
+                    // A ring during the check is new work and keeps its successor.
+                    if (failed && !owed && execution.rung === rung) execution.pendingWake = undefined
+                    settle(key, execution, exit)
+                  }),
+                )
+              }),
+            )
+          }),
           Effect.exit,
           Effect.asVoid,
         ),
@@ -149,15 +226,19 @@ export const make = <Key, E, Reason = never>(options: {
         return Deferred.await(start(key, true, "input", runOptions?.continued).done)
       })
 
-    const wake = (key: Key, scope: Promotable = "input") =>
+    const wake = (key: Key, wakeOptions?: Promotable | WakeOptions) =>
       Effect.sync(() => {
+        const scope = typeof wakeOptions === "string" ? wakeOptions : (wakeOptions?.scope ?? "input")
+        const reason = typeof wakeOptions === "object" ? (wakeOptions.reason ?? "unknown") : "unknown"
         const execution = executions.get(key)
         if (execution !== undefined) {
           // Coalesced wakes keep the widest scope: "input" subsumes "steer".
           execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
+          execution.pendingWakes.push({ scope, reason })
+          execution.rung++
           return
         }
-        start(key, false, scope)
+        start(key, false, scope, false, reason)
       })
 
     const interrupt = (key: Key, reason?: Reason): Effect.Effect<boolean> =>
@@ -169,12 +250,14 @@ export const make = <Key, E, Reason = never>(options: {
           // terminal outcome is already decided, so no reason attaches — but the interrupt
           // still claims the recorded wakes so settle does not start a dead-intent successor.
           execution.pendingWake = undefined
+          execution.pendingWakes = []
           return false
         }
         execution.stopping = true
         // Wakes recorded so far belong to the interrupted intent; the interrupt claims them.
         // Wakes arriving during cleanup are new admissions and restart normally at settle.
         execution.pendingWake = undefined
+        execution.pendingWakes = []
         execution.interruptionReason = reason
         // Fire and forget: nobody benefits from waiting out cleanup here, and callers like
         // the interrupt endpoint must acknowledge immediately even when finalizers are slow.

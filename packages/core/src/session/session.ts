@@ -178,7 +178,7 @@ export const make = Effect.fn("Session.make")(function* () {
       Effect.uninterruptible(
         Effect.gen(function* () {
           const admitted = yield* prepared.publish()
-          if (input.resume !== false) yield* execution.wake(sessionID)
+          if (input.resume !== false) yield* execution.wake(sessionID, { reason: "session.prompt" })
           if (onAccepted) yield* onAccepted
           return admitted
         }),
@@ -345,7 +345,7 @@ export const make = Effect.fn("Session.make")(function* () {
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(Bus.Service, bus),
     )
-    return yield* execution.wake(sessionID)
+    return yield* execution.wake(sessionID, { reason: "revert.clear" })
   })
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
     const session = yield* get(sessionID)

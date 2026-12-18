@@ -760,7 +760,7 @@ const layer = Layer.effect(
             // Only an unchanging timer prompt can be coalesced. Re-wake it in case the first wake was lost.
             const last = record.history.lastMessageID
             if (!event && action.to.session && last && (yield* pending(last))) {
-              if (!target.revert) yield* execution.wake(target.id)
+              if (!target.revert) yield* execution.wake(target.id, { reason: "automation.coalesce" })
               return yield* settle(record, run, {
                 ended: yield* Clock.currentTimeMillis,
                 updated: now,
@@ -992,7 +992,9 @@ const layer = Layer.effect(
       .all()
       .pipe(
         Effect.orDie,
-        Effect.flatMap((rows) => Effect.forEach(rows, (row) => execution.wake(row.sessionID), { discard: true })),
+        Effect.flatMap((rows) =>
+          Effect.forEach(rows, (row) => execution.wake(row.sessionID, { reason: "automation.rewake" }), { discard: true }),
+        ),
       )
 
     // Only an active timer has a due time.

@@ -1,5 +1,6 @@
 export * as SessionExecution from "./execution.js"
 
+import { desc, eq, sql } from "drizzle-orm"
 import { Cause, Clock, Context, Effect, Exit, Layer, Option } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
@@ -16,6 +17,7 @@ import { SessionProjector } from "./projector.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
+import { SessionMessageTable } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
@@ -37,7 +39,7 @@ export interface Interface {
     options?: { readonly continued?: boolean },
   ) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
-  readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly wake: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>
   /**
    * The durable sequence where the Session's current busy period started, if one is bound.
    * Sequence-bounded lookups use it to find only work created by this period.
@@ -61,7 +63,7 @@ export interface Interface {
   /** Rechecks a held subagent report after blocking work settles or is cancelled. */
   readonly recheckSubagent?: (
     sessionID: SessionSchema.ID,
-    wake?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+    wake?: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>,
   ) => Effect.Effect<void>
   /** Restores held-report bookkeeping for a rehydrated unclaimed subagent row after restart. */
   readonly restoreHeldSubagent?: (sessionID: SessionSchema.ID, afterSeq?: number) => Effect.Effect<void>
@@ -134,8 +136,8 @@ export const layer = Layer.effect(
     const holder: {
       coordinator?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason>
     } = {}
-    const wake = (sessionID: SessionSchema.ID) =>
-      Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID) : Effect.void))
+    const wake = (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) =>
+      Effect.suspend(() => (holder.coordinator ? holder.coordinator.wake(sessionID, options) : Effect.void))
     const background = CodeModeJob.make(jobs, yield* SessionSynthetic.make(wake), scope)
     const subagentReport = SubagentReport.make({
       store,
@@ -243,6 +245,33 @@ const result = yield* Effect.gen(function* () {
         ),
       drain: (sessionID, force, promotable, continued) =>
         drain(sessionID, continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force }, promotable),
+      // The same check an unforced drain makes before it delivers anything.
+      owed: (sessionID, promotable) => SessionRunner.hasDeliverableWork(db, sessionID, promotable),
+      onWake: (input) =>
+        Effect.gen(function* () {
+          if (input.state === "idle") {
+            const newest = yield* db
+              .select({
+                type: SessionMessageTable.type,
+                outcome: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.outcome')`,
+              })
+              .from(SessionMessageTable)
+              .where(eq(SessionMessageTable.session_id, input.key))
+              .orderBy(desc(SessionMessageTable.seq))
+              .limit(1)
+              .get()
+              .pipe(Effect.orDie)
+            if (newest?.type !== "idle" || newest.outcome !== "failed") return
+          }
+          const owed = input.owed ?? (yield* SessionRunner.hasDeliverableWork(db, input.key, input.scope))
+          yield* Effect.logInfo("Session wake after failure", {
+            sessionID: input.key,
+            state: input.state,
+            scope: input.scope,
+            reason: input.reason,
+            owed,
+          })
+        }),
       // One terminal observation per busy period, covering every coalesced drain.
       settled: (sessionID, exit, reason) =>
         reportLifecycle(
@@ -393,7 +422,7 @@ const result = yield* Effect.gen(function* () {
           return cancellation.interrupted
         }),
       resume: (sessionID, options) => reconcile.pipe(Effect.andThen(coordinator.run(sessionID, options))),
-      wake: (sessionID) => reconcile.pipe(Effect.andThen(coordinator.wake(sessionID))),
+      wake: (sessionID, options) => reconcile.pipe(Effect.andThen(coordinator.wake(sessionID, options))),
       awaitIdle: coordinator.awaitIdle,
       recheckSubagent: (sessionID, wake) =>
         subagentReport.recheck(sessionID, wake).pipe(

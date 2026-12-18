@@ -34,7 +34,7 @@ import { SessionTitle } from "../title.js"
 import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
+import { DrainResult, hasDeliverableWork, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -104,10 +104,8 @@ const layer = Layer.effect(
       let entering = true
       // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
       let hooked = false
-      if (at._tag === "Fresh" && !at.forced) {
-        const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
-        if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
-      }
+      if (at._tag === "Fresh" && !at.forced && !(yield* hasDeliverableWork(db, sessionID, promotable)))
+        return DrainResult.Complete()
       yield* plugins.awaitActivation
       yield* settleStaleCompactions(sessionID)
       yield* settleStaleToolCalls(sessionID)

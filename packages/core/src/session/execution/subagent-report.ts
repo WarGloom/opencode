@@ -29,7 +29,7 @@ export type Deps = {
   readonly store: Pick<SessionStore.Interface, "get" | "lastAssistantAfter" | "turnFinalAssistantsAfter" | "release">
   readonly jobs: Job.Interface
   readonly inbox: Inbox
-  readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly wake: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>
   /** Sessions genuinely draining: owned and not stopping, excluding settlement windows. */
   readonly draining: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Non-stopping active executions, including their settlement window; defaults to draining. */
@@ -194,7 +194,7 @@ export const make = (deps: Deps) => {
   const deliverReport = Effect.fnUntraced(function* (
     report: Job.SubagentOutboxReport,
     join: boolean,
-    wake: (sessionID: SessionSchema.ID) => Effect.Effect<void> = deps.wake,
+    wake: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void> = deps.wake,
   ) {
     const parentID = report.recovery.parentSessionID
     if (
@@ -258,7 +258,8 @@ export const make = (deps: Deps) => {
       )
       if (!shouldWake) return
       const parent = yield* deps.store.get(parentID)
-      if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* wake(parentID)
+      if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID)))
+        yield* wake(parentID, { reason: "subagent.report" })
     }).pipe(Effect.ensuring(unhold))
   })
 
@@ -268,7 +269,7 @@ export const make = (deps: Deps) => {
     options: {
       readonly outcome: "held" | "cancelled"
       readonly stopTree?: Effect.Effect<void>
-      readonly wake?: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+      readonly wake?: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>
     },
   ) {
     if (finishing.has(sessionID)) {
@@ -336,17 +337,17 @@ export const make = (deps: Deps) => {
   const finishHeld = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
     record: Held,
-    wake?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+    wake?: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>,
   ) {
     yield* settleHeldReport(sessionID, record, { outcome: "held", ...(wake ? { wake } : {}) })
   })
 
   const recheck: (
     sessionID: SessionSchema.ID,
-    wakeOverride?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+    wakeOverride?: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>,
   ) => Effect.Effect<void> = Effect.fnUntraced(function* (
     sessionID: SessionSchema.ID,
-    wakeOverride?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
+    wakeOverride?: (sessionID: SessionSchema.ID, options?: { readonly reason?: string }) => Effect.Effect<void>,
   ) {
     const record = held.get(sessionID)
     if (!record) return
@@ -374,7 +375,7 @@ export const make = (deps: Deps) => {
     }
     const pending = yield* pendingFor(sessionID)
     if (pending.length > 0) {
-      yield* (wakeOverride ?? deps.wake)(sessionID)
+      yield* (wakeOverride ?? deps.wake)(sessionID, { reason: "subagent.recheck" })
       return
     }
     const blocking = yield* blockingFor(sessionID)

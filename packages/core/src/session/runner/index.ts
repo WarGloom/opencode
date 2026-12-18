@@ -3,8 +3,9 @@ export * as SessionRunner from "./index.js"
 import type { FileSystem } from "../../filesystem.js"
 import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"
+import type { Database } from "../../database/database.js"
 import { SessionSchema } from "../schema.js"
-import type { Promotable, Reach } from "../inbox.js"
+import { SessionInbox, type Promotable, type Reach } from "../inbox.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
@@ -43,6 +44,16 @@ export const reach = (at: Position, entering: boolean, promotable: Promotable): 
   if (at._tag === "Continue") return entering ? "control" : "steer"
   return promotable === "steer" ? "control" : "input"
 }
+
+/** Whether an unforced fresh drain for `promotable` has deliverable inbox work. */
+export const hasDeliverableWork = (
+  db: Database.Interface["db"],
+  sessionID: SessionSchema.ID,
+  promotable: Promotable,
+): Effect.Effect<boolean> =>
+  SessionInbox.boundary(db, sessionID, reach({ _tag: "Fresh", forced: false }, true, promotable)).pipe(
+    Effect.map((next) => next._tag !== "Empty" && next._tag !== "Parked"),
+  )
 
 /** Runs one local continuation from already-recorded Session history. */
 export interface Interface {

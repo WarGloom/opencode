@@ -554,6 +554,40 @@ describe("SessionRunCoordinator", () => {
     }),
   )
 
+  it.effect("a wake rung during the post-failure owed check still starts a follow-up", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>()
+      const checking = yield* Deferred.make<void>()
+      const checked = yield* Deferred.make<void>()
+      const secondStarted = yield* Deferred.make<void>()
+      let runs = 0
+      const coordinator = yield* SessionRunCoordinator.make({
+        drain: () =>
+          Effect.sync(() => ++runs).pipe(
+            Effect.flatMap((run) =>
+              run === 1
+                ? Deferred.await(gate).pipe(Effect.andThen(Effect.fail(new Error("failed"))))
+                : Deferred.succeed(secondStarted, undefined),
+            ),
+          ),
+        // The wake the check reads finds nothing; a ring after the read is new work.
+        owed: () =>
+          Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(checked)), Effect.as(false)),
+      })
+
+      const resumed = yield* coordinator.run("session").pipe(Effect.exit, Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* coordinator.wake("session")
+      yield* Deferred.succeed(gate, undefined)
+      yield* Deferred.await(checking)
+      yield* coordinator.wake("session")
+      yield* Deferred.succeed(checked, undefined)
+
+      expect(Exit.isFailure(yield* Fiber.join(resumed))).toBe(true)
+      yield* Deferred.await(secondStarted)
+      expect(runs).toBe(2)
+    }),
+  )
   it.effect("does not cancel execution when a joined waiter is interrupted", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>()

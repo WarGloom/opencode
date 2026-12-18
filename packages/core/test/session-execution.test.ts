@@ -318,6 +318,130 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("after a failed drain, a wake with no deliverable work leaves the failure as the newest boundary", () =>
+    Effect.gen(function* () {
+      // given: a drain that fails after a wake without inbox work rang during it
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const inbox = yield* SessionInbox.Service
+      const sessionID = Session.ID.make("ses_failed_empty_wake")
+      yield* seedSessions(database, [sessionID])
+      const failing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const promoted: Array<number | undefined> = []
+      let failed = false
+      const wakeLogs: Array<unknown> = []
+      const logger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Info" && Array.isArray(message) && message[0] === "Session wake after failure")
+          wakeLogs.push(message[1])
+      })
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, (input) =>
+        !failed
+          ? Deferred.succeed(failing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Effect.sync(() => (failed = true))),
+              Effect.andThen(
+                Effect.fail(
+                  new AIError({
+                    reason: new AIError.Network({ message: "quota", transport: "http", operation: "request" }),
+                  }),
+                ),
+              ),
+            )
+          : SessionInbox.promote(database.db, bus, input.sessionID, "input").pipe(
+              Effect.tap((count) => Effect.sync(() => promoted.push(count))),
+              Effect.asVoid,
+            ),
+      ).pipe(Effect.provide(Logger.layer([logger])))
+      const execution = Context.get(context, SessionExecution.Service)
+      const resumed = yield* execution.resume(sessionID).pipe(Effect.exit, Effect.forkIn(scope))
+      yield* Deferred.await(failing)
+
+      // when
+      yield* execution.wake(sessionID, { reason: "revert.clear" })
+      yield* Deferred.succeed(release, undefined)
+      expect(Exit.isFailure(yield* Fiber.join(resumed))).toBe(true)
+      yield* execution.awaitIdle(sessionID)
+
+      // then: no empty successor ran, so recovery can still continue after the failed boundary
+      const idles = yield* store.messages({ sessionID, type: "idle", order: "asc" })
+      expect(idles.map((idle) => (idle.type === "idle" ? idle.outcome : idle.type))).toEqual(["failed"])
+      expect(
+        yield* inbox.admitAfter({
+          sessionID,
+          boundaryID: idles[0]!.id,
+          id: SessionMessage.ID.make("msg_failed_empty_wake_continue"),
+          text: "Continue",
+        }),
+      ).toBe("admitted")
+      expect(promoted).toEqual([])
+      expect(wakeLogs).toEqual([{ sessionID, state: "failed", scope: "input", reason: "revert.clear", owed: false }])
+
+      // A wake on an idle failed session logs once; a wake after it succeeds does not log.
+      yield* execution.wake(sessionID, { reason: "session.prompt" })
+      yield* execution.awaitIdle(sessionID)
+      yield* execution.wake(sessionID, { reason: "revert.clear" })
+      yield* execution.awaitIdle(sessionID)
+      expect(wakeLogs).toEqual([
+        { sessionID, state: "failed", scope: "input", reason: "revert.clear", owed: false },
+        { sessionID, state: "idle", scope: "input", reason: "session.prompt", owed: true },
+      ])
+    }),
+  )
+
+  it.effect("after a failed drain, a wake for new input still starts a successor", () =>
+    Effect.gen(function* () {
+      // given: a drain that fails after a steer was admitted during it
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const sessionID = Session.ID.make("ses_failed_input_wake")
+      const id = SessionMessage.ID.make("msg_failed_input_wake")
+      yield* seedSessions(database, [sessionID])
+      const failing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const promoted: Array<number | undefined> = []
+      let failed = false
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, (input) =>
+        !failed
+          ? Deferred.succeed(failing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Effect.sync(() => (failed = true))),
+              Effect.andThen(
+                Effect.fail(
+                  new AIError({
+                    reason: new AIError.Network({ message: "quota", transport: "http", operation: "request" }),
+                  }),
+                ),
+              ),
+            )
+          : SessionInbox.promote(database.db, bus, input.sessionID, "input").pipe(
+              Effect.tap((count) => Effect.sync(() => promoted.push(count))),
+              Effect.asVoid,
+            ),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const handles = yield* make().pipe(Effect.provideService(SessionExecution.Service, execution))
+      const resumed = yield* execution.resume(sessionID).pipe(Effect.exit, Effect.forkIn(scope))
+      yield* Deferred.await(failing)
+
+      // when
+      yield* handles.forSession(sessionID).synthetic({ id, text: "new input" })
+      yield* Deferred.succeed(release, undefined)
+      expect(Exit.isFailure(yield* Fiber.join(resumed))).toBe(true)
+      yield* execution.awaitIdle(sessionID)
+
+      // then
+      expect(promoted).toEqual([1])
+      const idles = yield* store.messages({ sessionID, type: "idle", order: "asc" })
+      expect(idles.map((idle) => (idle.type === "idle" ? idle.outcome : idle.type))).toEqual(["failed", "succeeded"])
+    }),
+  )
   it.effect("redelivery resumes pending synthetic input but never wakes consumed input", () =>
     Effect.gen(function* () {
       // given
