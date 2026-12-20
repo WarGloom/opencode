@@ -19,6 +19,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { Bus } from "@opencode/core/bus"
 import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInterruptJournal } from "@opencode/core/session/interrupt-journal"
@@ -34,11 +35,68 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
-import { admissionFixture, admissionTests } from "./fixture/subagent-admission"
+import { admissionFixture, admissionFixtureWithConfig, admissionTests } from "./fixture/subagent-admission"
 
 const it = admissionTests
 
 describe("subagent admission lifecycle", () => {
+  for (const boundary of ["drain", "recheck"] as const) {
+    const completion = boundary === "drain" ? "parent" : "none"
+    it.live(`releases a plugin generation after a descendant inbox blocker clears through ${boundary} (completion: ${completion})`, () =>
+      Effect.gen(function* () {
+        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({ subagent_join: true })
+        const jobs = yield* Job.Service
+        const inbox = yield* SessionInbox.Service
+        yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+        const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "join-blocker", target: { kind: "create" } })
+        const descendant = yield* sessions.create({ parentID: prepared.childSessionID, agent: input.agent, model: input.model })
+        const blocker = SessionMessage.ID.create()
+        yield* sessions.prompt({ sessionID: descendant.id, id: blocker, text: "Pending descendant work", delivery: "queue", resume: false })
+        const notices: SessionMessage.ID[] = []
+        const unsubscribe = yield* bus.listen((event) => {
+          if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
+          const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
+          return Effect.sync(() => {
+            if (data.item.type === "synthetic" && data.item.payload.metadata?.childID === prepared.childSessionID)
+              notices.push(data.inboxID)
+          })
+        })
+        yield* Effect.addFinalizer(() => unsubscribe)
+        yield* llm.push(TestLLM.text("Initial response", "initial"))
+        const started = yield* host.experimental.subagent.start({
+          admissionID: prepared.admissionID, prompt: { text: "Inspect" }, delivery: "queue", mode: "background", completion,
+        })
+        if (!started.run) throw new Error("Native start omitted its run reference")
+        const run = started.run
+        yield* sessions.wait(run.childSessionID)
+        expect((yield* sessions.get(run.childSessionID)).outcome).toBe("succeeded")
+        expect((yield* jobs.pendingBackground).find((job) => job.id === run.childSessionID)).toMatchObject({
+          status: "running", recovery: { afterSeq: expect.any(Number) },
+        })
+        expect(notices).toEqual([])
+        const acknowledged = yield* jobs.acknowledged(run.childSessionID)
+        if (!acknowledged) throw new Error("Held Job omitted its acknowledgement")
+
+        if (boundary === "drain") {
+          const gate = yield* llm.gate()
+          yield* llm.push(TestLLM.text("Final response", "final"))
+          yield* sessions.prompt({ sessionID: run.childSessionID, text: "Finish" })
+          yield* gate.started.pipe(Effect.timeout("5 seconds"))
+          yield* inbox.cancel({ id: blocker, sessionID: descendant.id })
+          yield* gate.release
+          yield* sessions.wait(run.childSessionID)
+        } else {
+          yield* sessions.cancelInbox({ sessionID: descendant.id, inboxID: blocker })
+        }
+
+        const result = yield* host.experimental.subagent.wait({ run }).pipe(Effect.timeout("5 seconds"))
+        yield* Deferred.await(acknowledged).pipe(Effect.timeout("5 seconds"))
+        expect(notices).toEqual(completion === "parent" ? [SessionMessage.ID.make(`msg_subagent_${run.generation}`)] : [])
+        expect(result.receipt).toMatchObject({ status: "completed", output: boundary === "drain" ? "Final response" : "Initial response" })
+      }),
+    )
+  }
+
   it.live("output-model gate leaves host-generated no-text output unattributed", () =>
     Effect.gen(function* () {
       const { sessions, host, input, parent, llm } = yield* admissionFixture
