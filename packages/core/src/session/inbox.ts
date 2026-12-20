@@ -467,7 +467,10 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
               delivery: "steer",
             },
           },
-          { ...options, commit: input.commit },
+          {
+            ...options,
+            commit: () => (input.commit?.() ?? Effect.void).pipe(Effect.andThen(SessionDoorbell.ring(db, input.sessionID))),
+          },
         ] as const
         const publish: Effect.Effect<void> =
           input.model && !sameModel(input.model, captured.previous)

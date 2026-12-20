@@ -23,7 +23,7 @@ export type Prepared = {
   readonly publish: (policy?: {
     readonly delivery: SessionInbox.Delivery
     readonly metadata: Readonly<Record<string, unknown>>
-  }) => Effect.Effect<SessionInbox.User, PromptConflictError>
+  }) => Effect.Effect<SessionInbox.User, PromptConflictError | NotFoundError>
 }
 
 export const make = Effect.gen(function* () {

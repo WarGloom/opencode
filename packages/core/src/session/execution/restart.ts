@@ -1199,14 +1199,14 @@ export const layer = (options?: Options) =>
           const synthetic = SessionSynthetic.make(store, inbox, deferredPoke)
           const notices: Notices = {
             synthetic: (input, origin) => synthetic(input, origin),
-            report: (input) => synthetic(input, "subagent-report"),
+            report: (input) => synthetic(input.grouped ? input : { ...input, resume: true }, "subagent-report"),
           }
           // A plugin drives and recovers the children it admitted, so the host gives up their claims.
           yield* Effect.forEach(owned, (sessionID) => store.release(sessionID), { discard: true })
           // Reports settled before the crash still reach an abandoned parent's inbox, without waking it.
           const quiet: Notices = {
             synthetic: (input, origin) => notices.synthetic({ ...input, resume: false }, origin),
-            report: (input) => notices.report({ ...input, resume: false }),
+            report: (input) => synthetic({ ...input, resume: false }, "subagent-report"),
           }
           yield* Effect.gen(function* () {
             const recoverable = Effect.fnUntraced(function* (background: Job.Background) {
