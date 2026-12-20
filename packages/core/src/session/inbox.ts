@@ -1,6 +1,6 @@
 export * as SessionInbox from "./inbox.js"
 
-import { and, asc, desc, eq, inArray, lte, or } from "drizzle-orm"
+import { and, asc, desc, eq, inArray, lte, ne, or } from "drizzle-orm"
 import { absurd, Array, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Event } from "@opencode/schema/event"
@@ -766,7 +766,17 @@ export const listPromotable = Effect.fn("SessionInbox.listPromotable")(function*
     })
     .from(SessionInboxTable)
     .where(
-      and(inArray(SessionInboxTable.session_id, sessionIDs), inArray(SessionInboxTable.type, ["user", "synthetic"])),
+      and(
+        inArray(SessionInboxTable.session_id, sessionIDs),
+        inArray(SessionInboxTable.type, ["user", "synthetic"]),
+        // Older OMO versions parked a config-only notice after idle. It has no wake or work to join.
+        or(
+          eq(SessionInboxTable.type, "user"),
+          ne(SessionInboxTable.payload, {
+            text: "[restore checkpointed session agent configuration after compaction]\n<!-- OMO_INTERNAL_INITIATOR -->\n<!-- OMO_INTERNAL_NOREPLY -->",
+          }),
+        ),
+      ),
     )
     .orderBy(asc(SessionInboxTable.enqueued_seq))
     .all()
