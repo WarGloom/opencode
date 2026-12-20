@@ -56,7 +56,7 @@ for (const scenario of ["shell completes", "Code Mode completes", "Code Mode can
         codeMode
           ? TestLLM.toolCall("call-script", "execute", { code: "return await tools.hold({})", background: true })
           : TestLLM.toolCall("call-shell", "shell", { command, background: true }),
-        TestLLM.stop(),
+        TestLLM.text("Waiting for the background job", "job-pending"),
         TestLLM.text("Job result received", "job-result"),
       )
       const started = yield* subagent.start({
