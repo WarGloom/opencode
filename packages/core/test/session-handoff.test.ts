@@ -251,7 +251,7 @@ for (const busy of [false, true]) {
       const started = yield* Deferred.make<void>()
       const release = yield* Deferred.make<void>()
       const coordinator = yield* SessionRunCoordinator.make({
-        drain: (id: SessionSchema.ID, force, scope) =>
+        drain: (id: SessionSchema.ID, force) =>
           Effect.gen(function* () {
             if (force) {
               yield* Deferred.succeed(started, undefined)
@@ -259,7 +259,7 @@ for (const busy of [false, true]) {
               expect(yield* inbox.promote(id, "steer")).toBe(0)
               return
             }
-            yield* inbox.promote(id, scope)
+            yield* inbox.promote(id, "input")
           }),
       })
       const f = yield* setup({ execution: { ...SessionExecution.noop, wake: coordinator.wake } })

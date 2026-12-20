@@ -5,6 +5,7 @@ import { AI, AIError, StreamEvent, SystemPart } from "@opencode/ai/effect"
 import type { LLMRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
+import { ProviderConcurrency } from "@opencode/core/provider-concurrency"
 import { Agent } from "@opencode/core/agent"
 import { App } from "@opencode/core/app"
 import { Bus } from "@opencode/core/bus"
@@ -72,6 +73,7 @@ const pluginSupervisor = (captured: Ref.Ref<CodeModeAgents.Implementation | unde
     ),
     deps: [
       Agent.node,
+      ProviderConcurrency.node,
       CodeModeAgents.node,
       CodeModeRepl.node,
       Config.node,

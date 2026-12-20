@@ -43,7 +43,7 @@ describe("subagent admission lifecycle", () => {
     Effect.gen(function* () {
       const { sessions, host, input, parent, llm } = yield* admissionFixture
       yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
-      yield* llm.push(TestLLM.stop())
+      yield* llm.push(TestLLM.toolCalls())
       const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "output-model-no-text", target: { kind: "create" } })
       const receipt = yield* host.experimental.subagent.start({ admissionID: prepared.admissionID, prompt: { text: "inspect" }, delivery: "queue", mode: "foreground", completion: "none" }).pipe(Effect.timeout("2 seconds"))
       expect(receipt.status).toBe("completed")

@@ -1080,9 +1080,16 @@ describe("SubagentReport joined settlement", () => {
 
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const context = yield* buildExecution(scope, replies(database, child, "Child done"), { join: true })
+      const started = yield* Deferred.make<void>()
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID }) =>
+          sessionID === nested ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void,
+        { join: true },
+      )
       const execution = Context.get(context, SessionExecution.Service)
       yield* execution.wake(nested)
+      yield* Deferred.await(started)
       yield* execution.interrupt(nested)
       yield* execution.awaitIdle(nested)
 
