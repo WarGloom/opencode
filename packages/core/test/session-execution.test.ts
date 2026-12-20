@@ -1,3 +1,4 @@
+import { FSUtil } from "@opencode/util/fs-util"
 import type { FileSystem } from "@opencode/core/filesystem"
 import { describe, expect, test } from "bun:test"
 import { AIError } from "@opencode/ai/effect"

@@ -937,6 +937,7 @@ it.effect("returns Outcome.EmptyResponse for a stop or tool-calls response witho
     const llm = yield* TestLLM.Test
     const sessionID = Session.ID.create()
     const steps = yield* SessionStep.make.pipe(
+      Effect.provide(ProviderConcurrency.layer),
       Effect.provide(
         Layer.mock(Snapshot.Service)({
           capture: () => Effect.succeed(undefined),
