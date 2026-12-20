@@ -674,7 +674,7 @@ const layer = Layer.effect(
                 Effect.map((background) => !background.some((item) => item.kind === "subagent" && item.wakes)),
               ),
             })
-            if (outcome === "admitted") yield* execution.wake(input.sessionID)
+            if (outcome === "admitted") yield* execution.poke(input.sessionID)
             return outcome
           }),
         ),
@@ -690,7 +690,7 @@ const layer = Layer.effect(
               priorPrompts: attempt?.priorPrompts,
               commit: attempt ? () => attempt.commit().pipe(Effect.andThen(store.claim(input.sessionID))) : undefined,
               admitted: Effect.gen(function* () {
-                if (!(yield* result.get(input.sessionID).pipe(Effect.orDie)).revert) yield* execution.wake(input.sessionID)
+                if (!(yield* result.get(input.sessionID).pipe(Effect.orDie)).revert) yield* execution.poke(input.sessionID)
                 if (attempt) yield* attempt.signal
               }),
             })

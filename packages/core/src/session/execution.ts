@@ -414,7 +414,7 @@ export const layer = Layer.effect(
         authority: Effect.sync(() => attempt.record.phase === "held"),
         commit: () => journal.commit(attempt).pipe(Effect.andThen(store.claim(sessionID))),
         admitted: Effect.gen(function* () {
-          if (!(yield* store.get(sessionID))?.revert) yield* wake(sessionID)
+          if (!(yield* store.get(sessionID))?.revert) yield* poke(sessionID)
           yield* journal.committed(attempt)
         }),
       })
@@ -520,7 +520,16 @@ export const layer = Layer.effect(
           const attempt = yield* journal.begin(input.sessionID, input.owner, info?.status === "running" ? info.generation : undefined)
           if (!attempt) return undefined
           const [watermark] = yield* store.messages({ sessionID: input.sessionID, order: "desc", limit: 1 })
-          if (!(yield* captured.interrupt(`recovery:${attempt.record.id}`))) {
+          const interrupted = yield* db
+            .transaction(() =>
+              captured
+                .interrupt(`recovery:${attempt.record.id}`)
+                .pipe(
+                  Effect.tap((accepted) => (accepted ? SessionDoorbell.silence(db, input.sessionID) : Effect.void)),
+                ),
+            )
+            .pipe(Effect.orDie)
+          if (!interrupted) {
             yield* journal.finish(attempt, "failed", "Recovery did not capture an active execution")
             yield* journal.forget(attempt)
             return undefined
