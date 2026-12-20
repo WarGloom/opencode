@@ -48,8 +48,8 @@ export type Background = typeof Background.Type
 export type Status = Background["status"]
 
 export type SubagentReportState =
-  // The plugin owner settles this job without a parent report.
-  | { readonly mode: "foreground" }
+  // The plugin Job owns completion. Release only the hold observed for this generation.
+  | { readonly mode: "foreground"; readonly releaseHold?: Effect.Effect<void> }
   | {
       readonly mode: "background"
       readonly notificationID: SessionMessage.ID
@@ -244,6 +244,8 @@ export interface Interface {
   readonly subagentAfterSeq: (id: string) => Effect.Effect<number | undefined>
   /** Waits while a live job is held. Returns immediately when the job is not held. */
   readonly awaitHeld: (id: string) => Effect.Effect<void>
+  /** Captures a pending hold so its owner can wait outside the admission lock. */
+  readonly pendingHold: (id: string, generation: string) => Effect.Effect<Effect.Effect<void> | undefined>
   /** Releases a held job without acknowledging its notification. */
   readonly unhold: (id: string) => Effect.Effect<void>
   /** Restores a durable background row into the live registry, preserving its notification id and generation. */
@@ -926,11 +928,14 @@ export const make = Effect.gen(function* () {
             ? { ...job.recovery, afterSeq }
             : job.recovery
         const changed = recovery !== job.recovery
-        if (!changed && job.held) return [undefined, jobs] as const
+        const retired = job.held && recovery?.kind === "subagent" && recovery.pluginID !== undefined &&
+          (yield* Deferred.isDone(job.held))
+        const held = retired ? undefined : job.held
+        if (!changed && held) return [undefined, jobs] as const
         const next = {
           ...job,
           ...(recovery ? { recovery } : {}),
-          ...(job.held ? {} : { held: yield* Deferred.make<void>() }),
+          held: held ?? (yield* Deferred.make<void>()),
         }
         if (changed && next.isBackgrounded) yield* persistBackground(next)
         return [undefined, new Map(jobs).set(id, next)] as const
@@ -946,6 +951,12 @@ export const make = Effect.gen(function* () {
   const awaitHeld: Interface["awaitHeld"] = Effect.fnUntraced(function* (id) {
     const held = (yield* SynchronizedRef.get(state.jobs)).get(id)?.held
     if (held) yield* Deferred.await(held)
+  })
+
+  const pendingHold: Interface["pendingHold"] = Effect.fnUntraced(function* (id, generation) {
+    const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
+    const held = job?.info.generation === generation ? job.held : undefined
+    if (held && !(yield* Deferred.isDone(held))) return Deferred.await(held)
   })
 
   const unhold: Interface["unhold"] = Effect.fnUntraced(function* (id) {
@@ -1046,12 +1057,15 @@ export const make = Effect.gen(function* () {
         }
         const live = job.info.status === "running" && !job.settling
         if (job.recovery?.kind === "subagent" && job.recovery.pluginID !== undefined) {
-          if (live) return [{ mode: "foreground" }, jobs]
+          const report: SubagentReportState = job.held && !Deferred.isDoneUnsafe(job.held)
+            ? { mode: "foreground", releaseHold: Deferred.succeed(job.held, undefined).pipe(Effect.asVoid) }
+            : { mode: "foreground" }
+          if (live) return [report, jobs]
           const matches =
             boundGeneration === job.generation ||
             (boundGeneration === undefined && creationTickCancelled === true && job.info.status === "cancelled")
           if (!matches) return [{ mode: "none" }, jobs]
-          return [{ mode: "foreground" }, new Map(jobs).set(id, { ...job, reported: true })]
+          return [report, new Map(jobs).set(id, { ...job, reported: true })]
         }
         if (!job.isBackgrounded || !job.info.notificationID || job.recovery?.kind !== "subagent") {
           return [{ mode: "none" }, jobs]
@@ -1123,6 +1137,7 @@ export const make = Effect.gen(function* () {
     hold,
     subagentAfterSeq,
     awaitHeld,
+    pendingHold,
     unhold,
     rehydrate,
     onSettled,

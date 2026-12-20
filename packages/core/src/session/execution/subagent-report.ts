@@ -255,6 +255,12 @@ export const make = (deps: Deps) => {
     yield* Effect.gen(function* () {
       const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, record.boundGeneration)
       if (options.stopTree) yield* options.stopTree
+      if (jobState.mode === "foreground") {
+        if (options.outcome === "held" && held.get(sessionID) !== record) return
+        held.delete(sessionID)
+        if (jobState.releaseHold) yield* jobState.releaseHold
+        return
+      }
       const child = yield* deps.store.get(sessionID)
       const parent = child?.parentID ? yield* deps.store.get(child.parentID) : undefined
       if (
@@ -474,7 +480,7 @@ export const make = (deps: Deps) => {
       return {
         mode: jobState.mode,
         commit: () => deps.store.release(sessionID),
-        deliver: Effect.void,
+        deliver: jobState.releaseHold ?? Effect.void,
       }
     }
     // An automation run's child or a Code Mode agent() child finishes quietly; only a follow-up the parent sent through a Job reports back.

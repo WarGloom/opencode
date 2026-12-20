@@ -622,6 +622,8 @@ const make = Effect.gen(function* () {
                     // Keep the generation open until the job notifier wakes the child. Include finished jobs
                     // whose notice is not yet admitted; the notifier consumes the row only after waking.
                     if (outstanding) return { held: child, assistantID: assistant?.id }
+                    const hold = info && (yield* jobs.pendingHold(child.id, info.generation))
+                    if (hold) return { hold }
                     if ((yield* execution.isActive(child.id)) || (yield* Deferred.isDone(started))) return undefined
                   }
                   if (info !== undefined) ending.add(info.generation)
@@ -658,6 +660,12 @@ const make = Effect.gen(function* () {
                   return Exit.succeed("")
                 }),
               )
+              if (result && typeof result !== "string" && "hold" in result && result.hold !== undefined) {
+                // Stay open to follow-ups while a descendant blocks completion. Re-read the outcome
+                // after the next drain or a release without a new drain (for example, inbox cancellation).
+                yield* Effect.raceFirst(result.hold, Deferred.await(started))
+                return undefined
+              }
               if (result === "await-start" || (result && "held" in result)) {
                 if (result !== "await-start")
                   yield* noticeWhileHeld({
