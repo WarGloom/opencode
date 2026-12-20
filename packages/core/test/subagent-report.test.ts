@@ -1003,7 +1003,7 @@ describe("SubagentReport joined settlement", () => {
     }),
   )
 
-  it.effect("lists promotable subtree inbox rows in admission order without SQL casts", () =>
+  it.effect("lists pending work in admission order but ignores legacy OMO configuration restores", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const inbox = yield* SessionInbox.Service
@@ -1014,6 +1014,8 @@ describe("SubagentReport joined settlement", () => {
       yield* seedSessions(database, [parent])
       yield* seedSessions(database, [child], { parent_id: parent })
       yield* seedSessions(database, [grandchild], { parent_id: child })
+      const restore =
+        "[restore checkpointed session agent configuration after compaction]\n<!-- OMO_INTERNAL_INITIATOR -->\n<!-- OMO_INTERNAL_NOREPLY -->"
       yield* inbox.admit({
         id: SessionMessage.ID.create(),
         sessionID: grandchild,
@@ -1022,7 +1024,7 @@ describe("SubagentReport joined settlement", () => {
       yield* inbox.admit({
         id: SessionMessage.ID.create(),
         sessionID: child,
-        item: { type: "user", payload: { text: "first child prompt" }, delivery: "queue" },
+        item: { type: "user", payload: { text: restore }, delivery: "queue" },
       })
       yield* inbox.admit({
         id: SessionMessage.ID.create(),
@@ -1030,6 +1032,14 @@ describe("SubagentReport joined settlement", () => {
         item: { type: "synthetic", payload: { text: "second child notice" }, delivery: "steer" },
       })
       yield* inbox.admitCompaction({ id: SessionMessage.ID.create(), sessionID: child, delivery: "steer" })
+      for (const delivery of ["queue", "steer"] as const) {
+        yield* inbox.admit({
+          id: SessionMessage.ID.create(),
+          sessionID: grandchild,
+          item: { type: "synthetic", payload: { text: restore }, delivery },
+          wake: false,
+        })
+      }
 
       const items = yield* SessionBackground.pendingInbox(database.db, store, parent)
       expect(items).toHaveLength(3)
