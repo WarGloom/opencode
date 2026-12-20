@@ -488,19 +488,12 @@ const make = Effect.gen(function* () {
     promptID?: SessionMessage.ID,
     active?: Job.Info,
   ) {
-    const existing = yield* jobs.get(recovery.childSessionID)
-    if (
-      recovery.pluginID === undefined &&
-      promptID !== undefined &&
-      existing?.status === "running" &&
-      (yield* jobs.currentGeneration(recovery.childSessionID, existing.generation))?.running === false
-    ) {
-      yield* register(recovery, existing, promptID)
-      yield* close(existing.generation)
-      return existing
-    }
     yield* restorePrompts(recovery)
     const currentJob = active ?? (recovery.pluginID === undefined ? undefined : yield* current(recovery.childSessionID))
+    // A native follow-up during settlement needs a new job, but its wake must still be cancellable.
+    // A forced resume after the old execution releases would revive work a stop already silenced.
+    const settling = recovery.pluginID === undefined && promptID !== undefined && currentJob !== undefined &&
+      (yield* jobs.currentGeneration(recovery.childSessionID, currentJob.generation))?.running === false
     if (currentJob !== undefined)
       revisions.set(currentJob.generation, (revisions.get(currentJob.generation) ?? 0) + 1)
     return yield* jobs
@@ -545,7 +538,7 @@ const make = Effect.gen(function* () {
           const resumed =
             abandoned._tag === "Failure"
               ? Exit.fail(abandoned.failure)
-              : yield* sessions.resume(recovery.childSessionID).pipe(Effect.exit)
+              : settling ? Exit.void : yield* sessions.resume(recovery.childSessionID).pipe(Effect.exit)
           // The idle that closed a failed resume. A coordinator can start the next run before the resume returns.
           const failedIdle = Exit.isFailure(resumed)
             ? (yield* sessions.messages({ sessionID: recovery.childSessionID, order: "desc", limit: 20 })).find(
@@ -706,7 +699,7 @@ const make = Effect.gen(function* () {
         Effect.tap((info) =>
           recovery.pluginID === undefined ? Effect.void : execution.bindJob(recovery.childSessionID, info.generation),
         ),
-        Effect.tap(() => (recovery.pluginID === undefined ? Effect.void : execution.wake(recovery.childSessionID))),
+        Effect.tap(() => (recovery.pluginID !== undefined || settling ? execution.wake(recovery.childSessionID) : Effect.void)),
         Effect.tap((info) => {
           // A plugin generation reports through notify. A native one reports at the child's settlement, so its
           // first start in this process also forks the observer that closes it. A plugin start claims its generation
