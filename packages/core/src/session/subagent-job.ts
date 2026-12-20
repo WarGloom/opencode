@@ -28,6 +28,9 @@ type StopTree = (sessionID: SessionSchema.ID) => Effect.Effect<void>
 type Admitted = { readonly sessionID: Session.ID; readonly ids: Set<SessionMessage.ID> }
 type Outcome = Pick<Job.Info, "generation" | "status" | "output" | "error">
 
+const hasText = (assistant: SessionMessage.Assistant) =>
+  assistant.content.some((part) => part.type === "text" && part.text.length > 0)
+
 // The sender reads a closed generation's outcome, so what was not delivered goes where its result or error text goes.
 const annotate = <T extends Outcome>(info: T, note: string): T =>
   info.status === "completed"
@@ -496,6 +499,16 @@ const make = Effect.gen(function* () {
       (yield* jobs.currentGeneration(recovery.childSessionID, currentJob.generation))?.running === false
     if (currentJob !== undefined)
       revisions.set(currentJob.generation, (revisions.get(currentJob.generation) ?? 0) + 1)
+    // A durable join cursor plus an unclaimed successful idle means there is a report to
+    // finish, not an interrupted model step to resume.
+    const restoreHeld =
+      recovery.pluginID !== undefined &&
+      recovery.afterSeq !== undefined &&
+      currentJob === undefined &&
+      execution.restoreHeldSubagent !== undefined &&
+      execution.recheckSubagent !== undefined &&
+      (yield* store.get(recovery.childSessionID))?.outcome === "succeeded" &&
+      !(yield* store.listSuspended()).includes(recovery.childSessionID)
     return yield* jobs
       .start({
         id: recovery.childSessionID,
@@ -504,6 +517,7 @@ const make = Effect.gen(function* () {
         metadata: {},
         recovery,
         background: recovery.pluginID === undefined,
+        held: restoreHeld,
         generation: recovery.generation,
         notificationID:
           recovery.generation === undefined ? undefined : SessionMessage.ID.make(`msg_subagent_${recovery.generation}`),
@@ -538,7 +552,7 @@ const make = Effect.gen(function* () {
           const resumed =
             abandoned._tag === "Failure"
               ? Exit.fail(abandoned.failure)
-              : settling ? Exit.void : yield* sessions.resume(recovery.childSessionID).pipe(Effect.exit)
+              : settling || restoreHeld ? Exit.void : yield* sessions.resume(recovery.childSessionID).pipe(Effect.exit)
           // The idle that closed a failed resume. A coordinator can start the next run before the resume returns.
           const failedIdle = Exit.isFailure(resumed)
             ? (yield* sessions.messages({ sessionID: recovery.childSessionID, order: "desc", limit: 20 })).find(
@@ -631,7 +645,12 @@ const make = Effect.gen(function* () {
                   if (child.outcome === "failed" || child.outcome === "interrupted")
                     return Exit.fail(assistant?.error ?? new Error(`Subagent execution ${child.outcome}`))
                   if (recovery.pluginID !== undefined) {
-                    const observed = yield* store
+                    const afterSeq = yield* jobs.subagentAfterSeq(recovery.childSessionID)
+                    const joined = afterSeq === undefined
+                      ? undefined
+                      : yield* store.turnFinalAssistantsAfter({ sessionID: child.id, afterSeq }).pipe(Effect.result)
+                    if (joined?._tag === "Failure") return Exit.fail(joined.failure)
+                    const observed = joined ? joined.success.findLast(hasText) : yield* store
                       .lastAssistantAfter({ sessionID: recovery.childSessionID, afterSeq: startedSeq })
                       .pipe(
                         Effect.catchCauseIf(
@@ -645,9 +664,8 @@ const make = Effect.gen(function* () {
                       )
                     if (
                       observed !== undefined &&
-                      observed.id === assistant?.id &&
                       generation !== undefined &&
-                      assistant.content.some((part) => part.type === "text" && part.text.length > 0)
+                      (joined !== undefined || (observed.id === assistant?.id && hasText(observed)))
                     ) {
                       const entries = yield* admissions.list(recovery.pluginID)
                       for (const entry of entries) {
@@ -655,7 +673,7 @@ const make = Effect.gen(function* () {
                           yield* admissions.put({ ...entry, outputModel: observed.model })
                       }
                     }
-                    return Exit.succeed(SubagentCompletion.text(assistant))
+                    return Exit.succeed(joined ? SubagentCompletion.texts(joined.success) : SubagentCompletion.text(assistant))
                   }
                   return Exit.succeed("")
                 }),
@@ -707,7 +725,19 @@ const make = Effect.gen(function* () {
         Effect.tap((info) =>
           recovery.pluginID === undefined ? Effect.void : execution.bindJob(recovery.childSessionID, info.generation),
         ),
-        Effect.tap(() => (recovery.pluginID !== undefined || settling ? execution.wake(recovery.childSessionID) : Effect.void)),
+        Effect.tap(() =>
+          Effect.gen(function* () {
+            const id = recovery.childSessionID
+            if (!restoreHeld) {
+              if (recovery.pluginID !== undefined || settling) yield* execution.wake(id)
+              return
+            }
+            yield* execution.restoreHeldSubagent?.(id, recovery.afterSeq) ?? Effect.void
+            const pending = yield* SessionInbox.boundary(db, id, "input")
+            if (SessionInbox.drainable(pending)) yield* execution.wake(id)
+            else yield* execution.recheckSubagent?.(id) ?? Effect.void
+          }),
+        ),
         Effect.tap((info) => {
           // A plugin generation reports through notify. A native one reports at the child's settlement, so its
           // first start in this process also forks the observer that closes it. A plugin start claims its generation
