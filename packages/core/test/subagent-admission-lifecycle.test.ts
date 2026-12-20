@@ -39,6 +39,29 @@ import { admissionFixture, admissionFixtureWithConfig, admissionTests } from "./
 
 const it = admissionTests
 
+const restartOwnership = Effect.fnUntraced(function* (llm: TestLLM.TestInterface) {
+  const bus = yield* Bus.Service
+  const admissions = yield* SubagentAdmissionStore.Service
+  return AppNodeBuilder.build(LayerNode.group([Session.node, Job.node, SessionExecution.node, LocationServiceMap.node]), [
+    Database.node.replace(Layer.succeed(Database.Service, yield* Database.Service)),
+    Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+    SessionProjector.node.replace(Layer.empty),
+    KV.node.replace(Layer.succeed(KV.Service, yield* KV.Service)),
+    SubagentAdmissionStore.node.replace(Layer.succeed(SubagentAdmissionStore.Service, admissions)),
+    Global.node.replace(tempGlobalLayer),
+    offlineModels,
+    Watcher.node.replace(Watcher.configured({ enabled: false })),
+    LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(llm)))),
+    SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
+      select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+      resolve: () => Effect.succeed(SessionRunnerModel.resolved(
+        languageModel({ id: "review", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
+        { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
+      )),
+    })),
+  ])
+})
+
 describe("subagent admission lifecycle", () => {
   for (const boundary of ["drain", "recheck"] as const) {
     const completion = boundary === "drain" ? "parent" : "none"
@@ -49,6 +72,10 @@ describe("subagent admission lifecycle", () => {
         const inbox = yield* SessionInbox.Service
         yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
         const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "join-blocker", target: { kind: "create" } })
+        yield* llm.push(TestLLM.text("Earlier response outside the generation", "earlier"))
+        yield* sessions.prompt({ sessionID: prepared.childSessionID, text: "Earlier work" })
+        yield* sessions.wait(prepared.childSessionID)
+        yield* sessions.wait(parent.id)
         const descendant = yield* sessions.create({ parentID: prepared.childSessionID, agent: input.agent, model: input.model })
         const blocker = SessionMessage.ID.create()
         yield* sessions.prompt({ sessionID: descendant.id, id: blocker, text: "Pending descendant work", delivery: "queue", resume: false })
@@ -92,7 +119,9 @@ describe("subagent admission lifecycle", () => {
         const result = yield* host.experimental.subagent.wait({ run }).pipe(Effect.timeout("5 seconds"))
         yield* Deferred.await(acknowledged).pipe(Effect.timeout("5 seconds"))
         expect(notices).toEqual(completion === "parent" ? [SessionMessage.ID.make(`msg_subagent_${run.generation}`)] : [])
-        expect(result.receipt).toMatchObject({ status: "completed", output: boundary === "drain" ? "Final response" : "Initial response" })
+        expect(result.receipt).toMatchObject({
+          status: "completed", output: boundary === "drain" ? "Initial response\n\nFinal response" : "Initial response",
+        })
       }),
     )
   }
@@ -185,24 +214,7 @@ describe("subagent admission lifecycle", () => {
       const locations = yield* LocationServiceMap.Service
       yield* Effect.gen(function* () {
         const admissions = yield* SubagentAdmissionStore.Service
-        const ownership = AppNodeBuilder.build(LayerNode.group([Session.node, Job.node, SessionExecution.node, LocationServiceMap.node]), [
-          Database.node.replace(Layer.succeed(Database.Service, yield* Database.Service)),
-          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
-          SessionProjector.node.replace(Layer.empty),
-          KV.node.replace(Layer.succeed(KV.Service, yield* KV.Service)),
-          SubagentAdmissionStore.node.replace(Layer.succeed(SubagentAdmissionStore.Service, admissions)),
-          Global.node.replace(tempGlobalLayer),
-          offlineModels,
-          Watcher.node.replace(Watcher.configured({ enabled: false })),
-          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.make(AI.Service, TestAI.make(llm)))),
-          SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
-      select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
-            resolve: () => Effect.succeed(SessionRunnerModel.resolved(
-              languageModel({ id: "review", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }),
-              { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 } },
-            )),
-          })),
-        ])
+        const ownership = yield* restartOwnership(llm)
         const originalScope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(originalScope, Exit.void))
         const original = yield* Layer.buildWithScope(Layer.fresh(ownership), originalScope)
@@ -252,6 +264,78 @@ describe("subagent admission lifecycle", () => {
       }).pipe(Effect.provide(locations.get(parent.location)))
     }),
   )
+
+  for (const completion of ["parent", "none"] as const) {
+    it.live(`restores a held plugin generation without replaying its joined replies (completion: ${completion})`, () =>
+      Effect.gen(function* () {
+        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({ subagent_join: true })
+        yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+        const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "restart-held", target: { kind: "create" } })
+        const descendant = yield* sessions.create({ parentID: prepared.childSessionID, agent: input.agent, model: input.model })
+        const blocker = SessionMessage.ID.create()
+        yield* sessions.prompt({ sessionID: descendant.id, id: blocker, text: "Pending descendant work", delivery: "queue", resume: false })
+
+        const ownership = yield* restartOwnership(llm)
+        const originalScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(originalScope, Exit.void))
+        const original = yield* Layer.buildWithScope(Layer.fresh(ownership), originalScope)
+        const originalSessions = Context.get(original, Session.Service)
+        const originalJobs = Context.get(original, Job.Service)
+        const originalLocations = Context.get(original, LocationServiceMap.Service)
+        const originalRuns = yield* SubagentAdmissionRun.Service.pipe(Effect.provide(originalLocations.get(parent.location)))
+        yield* llm.push(TestLLM.text("Initial response", "initial"), TestLLM.text("Final response", "final"))
+        const started = yield* originalRuns.start("lifetime-owner", {
+          admissionID: prepared.admissionID, prompt: { text: "Inspect" }, delivery: "queue", mode: "background", completion,
+        })
+        if (!started.run) throw new Error("Native start omitted its run reference")
+        const run = started.run
+        yield* originalSessions.wait(run.childSessionID)
+        yield* originalSessions.prompt({ sessionID: run.childSessionID, text: "Finish" })
+        yield* originalSessions.wait(run.childSessionID)
+        const cursor = yield* originalJobs.subagentAfterSeq(run.childSessionID)
+        expect(cursor).toBeNumber()
+        yield* Scope.close(originalScope, Exit.void)
+
+        const restarted = yield* Layer.build(Layer.fresh(ownership))
+        const restartedSessions = Context.get(restarted, Session.Service)
+        const restartedJobs = Context.get(restarted, Job.Service)
+        const restartedLocations = Context.get(restarted, LocationServiceMap.Service)
+        const restartedRuns = yield* SubagentAdmissionRun.Service.pipe(Effect.provide(restartedLocations.get(parent.location)))
+        let childStarts = 0
+        const notices: { id: SessionMessage.ID; text: string }[] = []
+        const unsubscribe = yield* bus.listen((event) => {
+          if (event.type === SessionEvent.Execution.Started.type && event.durable?.aggregateID === run.childSessionID)
+            return Effect.sync(() => { childStarts++ })
+          if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
+          const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
+          if (data.item.type !== "synthetic" || data.item.payload.metadata?.childID !== run.childSessionID) return Effect.void
+          const text = data.item.payload.text
+          return Effect.sync(() => { notices.push({ id: data.inboxID, text }) })
+        })
+        yield* Effect.addFinalizer(() => unsubscribe)
+        expect(yield* restartedRuns.ready("lifetime-owner", { run })).toMatchObject({ status: "running", run })
+        expect((yield* restartedJobs.pendingBackground).find((job) => job.id === run.childSessionID)).toMatchObject({
+          status: "running", recovery: { generation: run.generation, afterSeq: cursor },
+        })
+        expect(notices).toEqual([])
+        const acknowledged = yield* restartedJobs.acknowledged(run.childSessionID)
+        if (!acknowledged) throw new Error("Held Job omitted its acknowledgement")
+        yield* restartedSessions.cancelInbox({ sessionID: descendant.id, inboxID: blocker })
+        const result = yield* restartedRuns.wait("lifetime-owner", { run }).pipe(Effect.timeout("5 seconds"))
+        yield* Deferred.await(acknowledged).pipe(Effect.timeout("5 seconds"))
+        yield* restartedRuns.ready("lifetime-owner", { run })
+
+        const output = "Initial response\n\nFinal response"
+        expect(result.receipt).toMatchObject({ status: "completed", run, output,
+          outputModel: { id: input.model.id, providerID: input.model.providerID },
+        })
+        expect(notices).toEqual(completion === "parent" ? [{
+          id: SessionMessage.ID.make(`msg_subagent_${run.generation}`), text: expect.stringContaining(output),
+        }] : [])
+        expect(childStarts).toBe(0)
+      }),
+    )
+  }
 
   it.live("preserves a delegated generation through a plugin timeout and delivers its recovered result once", () =>
     Effect.gen(function* () {

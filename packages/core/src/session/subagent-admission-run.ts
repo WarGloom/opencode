@@ -104,9 +104,12 @@ export const make = Effect.gen(function* () {
       })
     return entry
   })
-  const activate = Effect.fn(function* (entry: SubagentAdmissionStore.Entry, phase: "start" | "resume" = "start") {
+  const activate = Effect.fn(function* (
+    entry: SubagentAdmissionStore.Entry,
+    recovered?: Extract<Job.Recovery, { kind: "subagent" }>,
+  ) {
     if (entry.start === undefined || entry.generation === undefined) return SubagentAdmission.receipt(entry)
-    yield* authorization.check(entry, phase)
+    yield* authorization.check(entry, recovered ? "resume" : "start")
     const start = entry.start
     if (start.delivery === "steer") yield* execution.bindPrompt?.(entry.generation, start.promptID) ?? Effect.void
     yield* sessions.prompt({
@@ -131,6 +134,8 @@ export const make = Effect.gen(function* () {
       generation: entry.generation,
       completion: start.completion,
       completionGroup: start.completionGroup,
+      afterSeq: recovered?.afterSeq,
+      completionMember: recovered?.completionMember,
     }
     const info = yield* subagents.start(recovery, start.promptID)
     if (info.generation !== entry.generation)
@@ -277,7 +282,7 @@ export const make = Effect.gen(function* () {
           background.recovery.childSessionID === entry.childSessionID &&
           background.recovery.parentSessionID === entry.parentSessionID &&
           background.recovery.agent === entry.agent
-        return yield* activate(entry, resumed ? "resume" : "start")
+        return yield* activate(entry, resumed ? background.recovery : undefined)
       }),
     )
   })
