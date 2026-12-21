@@ -8205,6 +8205,112 @@ describe("SessionRunnerLLM", () => {
     expect(yield* syntheticCount).toBe(3)
   })
 
+  for (const kind of ["empty after a tool call", "whitespace", "reasoning"] as const) {
+    scenario(`finishes a notification-only turn without an empty stop retry (${kind})`, function* (s) {
+      yield* s.runPrompt("Earlier request")
+      // The scenario coordinator does not publish execution terminals.
+      yield* s.bus.publish(SessionEvent.Execution.Succeeded, { sessionID })
+      yield* s.session.synthetic({ sessionID, text: "Advisory", metadata: { notificationOnly: true }, resume: false })
+      if (kind === "empty after a tool call") {
+        yield* s.session.report({
+          sessionID,
+          text: "Subagent result",
+          metadata: { source: "subagent", state: "completed", completionGroup: "workers", completionOrder: 0 },
+          resume: false,
+        })
+        yield* s.llm.push(TestLLM.toolCall("call-echo", "echo", { text: "Read result" }))
+      }
+      yield* s.llm.push(
+        kind === "reasoning"
+          ? TestLLM.stop(
+              StreamEvent.reasoningStart({ id: "thought" }),
+              StreamEvent.reasoningDelta({ id: "thought", text: "Read the advisory" }),
+              StreamEvent.reasoningEnd({ id: "thought" }),
+            )
+          : kind === "whitespace"
+            ? TestLLM.stop(
+                StreamEvent.textStart({ id: "blank" }),
+                StreamEvent.textDelta({ id: "blank", text: "  \n" }),
+                StreamEvent.textEnd({ id: "blank" }),
+              )
+            : TestLLM.stop(),
+        TestLLM.text("Unwanted reply", "forced-reply"),
+      )
+
+      if (kind === "empty after a tool call") {
+        const tools = yield* s.blockTools()
+        const run = yield* s.resume.pipe(Effect.forkChild)
+        yield* tools.started
+        s.systemBaseline = "Changed context"
+        yield* tools.release
+        yield* Fiber.join(run)
+      } else {
+        yield* s.resume
+      }
+
+      const messages = yield* s.session.messages({ sessionID, order: "asc" })
+      const turn = messages.slice(messages.findLastIndex((message) => message.type === "idle") + 1)
+      expect(turn.map((message) => message.type)).toEqual(
+        kind === "empty after a tool call"
+          ? ["synthetic", "synthetic", "assistant", "system", "assistant"]
+          : ["synthetic", "assistant"],
+      )
+      expect(s.requests).toHaveLength(kind === "empty after a tool call" ? 3 : 2)
+    })
+  }
+
+  for (const [kind, metadata] of [
+    ["user then notice", undefined],
+    ["notice then user", undefined],
+    ["failed subagent", { source: "subagent", state: "error", notificationOnly: true }],
+    ["cancelled subagent", { source: "subagent", state: "cancelled" }],
+    ["actionable subagent result", { source: "subagent", state: "completed", notificationOnly: false }],
+    ["subagent result without a state", { source: "subagent", notificationOnly: true }],
+    ["Code Mode result", { source: "codemode", state: "completed", notificationOnly: true }],
+    ["nonzero shell result", { source: "shell", state: "completed", exit: 1, notificationOnly: true }],
+    ["unknown synthetic", { source: "unknown" }],
+    ["step directive", undefined],
+    ["no input", undefined],
+  ] as const) {
+    scenario(`keeps bounded empty stop recovery for ${kind}`, function* (s) {
+      const notice = s.session.synthetic({
+        sessionID,
+        text: "Advisory",
+        metadata: { notificationOnly: true },
+        resume: false,
+      })
+      if (kind === "user then notice") yield* s.admit("Do the work")
+      if (kind !== "no input") yield* notice
+      if (kind === "notice then user") yield* s.admit("Do the work")
+      if (metadata) yield* s.session.synthetic({ sessionID, text: "Other input", metadata, resume: false })
+      if (kind === "step directive") {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "experimental.step", (event) =>
+          Effect.sync(() => void event.messages.push({ text: "Address the outstanding error" })),
+        )
+      }
+      yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
+
+      expect(yield* s.resume.pipe(Effect.flip)).toMatchObject({ error: { type: "empty-response" } })
+      expect(s.requests).toHaveLength(3)
+    })
+  }
+
+  scenario("promotes a user steer after a notification-only turn stops silently", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Advisory", metadata: { notificationOnly: true }, resume: false })
+    yield* s.llm.push(TestLLM.stop(), TestLLM.text("Answered the user", "user-answer"))
+    const run = yield* s.resumePaused
+    yield* s.admit("Do the work")
+
+    yield* run.finish
+
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1])).toEqual(["Advisory", "Do the work"])
+    expect((yield* s.context).at(-1)).toMatchObject(
+      Expected.assistant({ finish: "stop" }, [Expected.text("Answered the user")]),
+    )
+  })
+
   scenario("retries an incomplete stream cleanly from the prompt when no tool ran", function* (s) {
     const failure = incompleteStream()
     yield* s.admit("Continue partial output")

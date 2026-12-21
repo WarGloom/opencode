@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { Model } from "@opencode/schema/model"
-import { and, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
 import { Credential } from "../../credential.js"
@@ -582,6 +582,37 @@ const layer = Layer.effect(
             assistantMessageID = SessionMessage.ID.create()
           }),
           EmptyResponse: Effect.fn("SessionRunner.continueEmptyResponse")(function* () {
+            // Compaction can hide input from model context. Use the durable idle boundary instead.
+            const idle = db
+              .select({ seq: SessionMessageTable.seq })
+              .from(SessionMessageTable)
+              .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
+              .orderBy(desc(SessionMessageTable.seq))
+              .limit(1)
+            const inputs = yield* db
+              .select({ type: SessionMessageTable.type, data: SessionMessageTable.data })
+              .from(SessionMessageTable)
+              .where(
+                and(
+                  eq(SessionMessageTable.session_id, sessionID),
+                  gt(SessionMessageTable.seq, sql`coalesce((${idle}), -1)`),
+                  inArray(SessionMessageTable.type, ["user", "synthetic", "shell"]),
+                ),
+              )
+              .all()
+              .pipe(Effect.orDie)
+            const notificationOnly =
+              inputs.length > 0 &&
+              inputs.every(({ type, data }) => {
+                if (type !== "synthetic") return false
+                const metadata = data.metadata
+                if (!metadata || metadata.notificationOnly === false || metadata.instruction !== undefined) return false
+                if (metadata.source === "shell" || metadata.source === "codemode") return false
+                if (metadata.source === "subagent") return metadata.state === "completed"
+                if (metadata.state !== undefined && metadata.state !== "completed") return false
+                return metadata.notificationOnly === true
+              })
+            if (notificationOnly) return false
             // The current response is included. User input or any step with visible output breaks the streak.
             const recent = (yield* store.context(sessionID))
               .filter((message) => message.type === "user" || message.type === "assistant")
