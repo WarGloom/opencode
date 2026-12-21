@@ -74,6 +74,8 @@ describe("SubagentCompletion", () => {
       )
       expect(sent[0]?.text).not.toContain("Background work still running:")
       expect(sent[0]?.text).not.toContain('state="running"')
+      expect(sent[0]?.metadata).toMatchObject({ source: "subagent", state: "completed" })
+      expect(sent[0]?.metadata?.notificationOnly).toBeUndefined()
     }),
   )
 
