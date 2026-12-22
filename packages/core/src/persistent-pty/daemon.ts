@@ -4,6 +4,7 @@ import net from "node:net"
 import path from "node:path"
 import { Cause, Data, Duration, Effect, Schema, Semaphore } from "effect"
 import type { Handoff } from "@opencode/schema/persistent-pty"
+import { ptyScopeCommand } from "@opencode/util/process-scope"
 
 const ProtocolVersion = 9
 const MaxFrameBytes = 8 * 1024 * 1024
@@ -269,10 +270,11 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
 
   const spawnDaemon = Effect.fn("PersistentPty.daemon.spawn")(function* () {
     const executable = yield* Effect.tryPromise({ try: binary, catch: (cause) => failure("spawn", cause) })
+    const launch = ptyScopeCommand(executable, ["daemon", "--runtime-dir", root, "--name", id])
     const child = yield* Effect.tryPromise({
       try: () =>
         new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
-          const child = spawn(executable, ["daemon", "--runtime-dir", root, "--name", id], {
+          const child = spawn(launch.command, launch.args, {
             detached: true,
             windowsHide: true,
             stdio: "ignore",
