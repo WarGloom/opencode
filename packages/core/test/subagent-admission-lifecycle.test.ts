@@ -908,6 +908,33 @@ describe("subagent admission lifecycle", () => {
     }),
   )
 
+  it.live("runs, finds and cancels a delegated generation without scanning the admission history", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent } = yield* admissionFixture
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const delegate = Effect.fnUntraced(function* (admissionID: string) {
+        yield* host.experimental.subagent.prepare({ ...input, admissionID, target: { kind: "create" } })
+        const receipt = yield* host.experimental.subagent.start({
+          admissionID, prompt: { text: admissionID }, delivery: "queue", mode: "foreground", completion: "none",
+        })
+        if (!receipt.run) throw new Error("Native start omitted its run")
+        return { ...receipt, run: receipt.run }
+      })
+      const history = yield* delegate("history")
+      const kv = yield* KV.Service
+      const scan = spyOn(kv, "scan")
+      yield* Effect.addFinalizer(() => Effect.sync(() => scan.mockRestore()))
+
+      const current = yield* delegate("current")
+      expect(current.status).toBe("completed")
+      expect((yield* host.experimental.subagent.get({ run: history.run }))?.admissionID).toBe("history")
+      expect((yield* host.experimental.subagent.get({ run: current.run }))?.admissionID).toBe("current")
+      expect(yield* host.experimental.subagent.get({ run: { ...current.run, generation: history.run.generation } })).toBeUndefined()
+      yield* host.experimental.subagent.cancel({ run: current.run })
+      expect(scan.mock.calls.filter(([options]) => options.prefix.startsWith("native-subagent:"))).toEqual([])
+    }),
+  )
+
   it.live("anchors primary team members to an authentic provisioning tool and revokes later authority", () =>
     Effect.gen(function* () {
       const { sessions, host, input, bus, parent, invokingMessageID } = yield* admissionFixture
@@ -1083,7 +1110,7 @@ describe("subagent admission lifecycle", () => {
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(cancelInbox(request))))
         yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
         // The first caller claims the generation's prompts while the job still runs, then is interrupted mid-cancel.
-        const first = yield* subagents.settle({ generation: run.generation, status: "cancelled" }).pipe(Effect.forkChild({ startImmediately: true }))
+        const first = yield* subagents.settle({ id: run.childSessionID, generation: run.generation, status: "cancelled" }).pipe(Effect.forkChild({ startImmediately: true }))
         yield* Deferred.await(entered).pipe(Effect.timeout("2 seconds"))
         const interrupting = yield* Fiber.interrupt(first).pipe(Effect.forkChild({ startImmediately: true }))
         yield* Deferred.succeed(release, undefined)

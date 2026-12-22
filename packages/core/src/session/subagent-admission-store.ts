@@ -99,15 +99,28 @@ export const make = Effect.gen(function* () {
       readonly cancelled: Deferred.Deferred<Receipt>
     }
   >()
-  const get = Effect.fn(function* (pluginID: string, admissionID: string) {
-    const value = yield* kv.get(key(pluginID, admissionID))
+  // The generation of every admission seen so far, by child session and admission key. Every write goes through `put`,
+  // so one full listing makes the index complete for the life of the process.
+  const children = new Map<string, Map<string, string | undefined>>()
+  let indexed = false
+  const index = (entry: Entry) => {
+    const admissionKey = key(entry.pluginID, entry.admissionID)
+    const generations = children.get(entry.childSessionID) ?? new Map<string, string | undefined>()
+    children.set(entry.childSessionID, generations)
+    // An admission never loses its generation, so a listing that read an older row must not clear it.
+    generations.set(admissionKey, entry.generation ?? generations.get(admissionKey))
+  }
+  const read = Effect.fn(function* (admissionKey: string) {
+    const value = yield* kv.get(admissionKey)
     if (value === undefined) return undefined
     return yield* Schema.decodeUnknownEffect(Entry)(value).pipe(Effect.orDie)
   })
+  const get = (pluginID: string, admissionID: string) => read(key(pluginID, admissionID))
   const put = (entry: Entry) =>
     Schema.decodeUnknownEffect(Schema.fromJsonString(Entry))(JSON.stringify(entry)).pipe(
       Effect.flatMap(Schema.encodeEffect(Entry)),
       Effect.flatMap((value) => Schema.decodeUnknownEffect(Schema.Json)(value)),
+      Effect.tap(() => Effect.sync(() => index(entry))),
       Effect.flatMap((value) => kv.set(key(entry.pluginID, entry.admissionID), value)),
       Effect.orDie,
     )
@@ -119,16 +132,32 @@ export const make = Effect.gen(function* () {
         prefix: pluginID === undefined ? prefix : `${prefix}${encodeURIComponent(pluginID)}:`,
         after,
       })
-      for (const entry of page.entries)
-        entries.push(yield* Schema.decodeUnknownEffect(Entry)(entry.value).pipe(Effect.orDie))
+      for (const value of page.entries) {
+        const entry = yield* Schema.decodeUnknownEffect(Entry)(value.value).pipe(Effect.orDie)
+        index(entry)
+        entries.push(entry)
+      }
       after = page.next
     } while (after !== undefined)
+    if (pluginID === undefined) indexed = true
     return entries
+  })
+  /** The admissions of one child session in key order, or only those of one of its generations. */
+  const forChild = Effect.fn(function* (childSessionID: string, generation?: string) {
+    if (!indexed) yield* list()
+    const keys = [...(children.get(childSessionID) ?? [])]
+      .filter((item) => generation === undefined || item[1] === generation)
+      .map((item) => item[0])
+      .sort()
+    return (yield* Effect.forEach(keys, read)).flatMap((entry) =>
+      entry === undefined || (generation !== undefined && entry.generation !== generation) ? [] : [entry],
+    )
   })
   return {
     get,
     put,
     list,
+    forChild,
     authorize: <E, R>(
       entry: Entry,
       effect: Effect.Effect<Receipt, E, R>,

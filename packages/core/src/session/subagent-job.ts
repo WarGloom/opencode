@@ -26,7 +26,7 @@ import { Event } from "@opencode/schema/event"
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 type StopTree = (sessionID: SessionSchema.ID) => Effect.Effect<void>
 type Admitted = { readonly sessionID: Session.ID; readonly ids: Set<SessionMessage.ID> }
-type Outcome = Pick<Job.Info, "generation" | "status" | "output" | "error">
+type Outcome = Pick<Job.Info, "id" | "generation" | "status" | "output" | "error">
 
 const hasText = (assistant: SessionMessage.Assistant) =>
   assistant.content.some((part) => part.type === "text" && part.text.length > 0)
@@ -415,12 +415,8 @@ const make = Effect.gen(function* () {
     info.status === "running"
       ? Effect.succeed(info)
       : Effect.gen(function* () {
-          const owners = yield* admissions.list()
-          yield* Effect.forEach(
-            owners.filter((owner) => owner.generation === info.generation),
-            restorePrompts,
-            { discard: true },
-          )
+          const owners = yield* admissions.forChild(info.id, info.generation)
+          yield* Effect.forEach(owners, restorePrompts, { discard: true })
           const note = yield* close(info.generation)
           return note === undefined ? info : annotate(info, note)
         })
@@ -448,9 +444,9 @@ const make = Effect.gen(function* () {
         if (recovery.pluginID !== undefined)
           yield* admissions.serialized(
             Effect.gen(function* () {
-              const entries = yield* admissions.list(recovery.pluginID)
+              const entries = yield* admissions.forChild(recovery.childSessionID, info.generation)
               for (const entry of entries) {
-                if (entry.childSessionID !== recovery.childSessionID || entry.generation !== info.generation) continue
+                if (entry.pluginID !== recovery.pluginID) continue
                 if (entry.ownerCancelled === true && info.status === "cancelled") ownerCancelled = true
                 yield* admissions.put({ ...entry, status: info.status, output: info.output, error: info.error })
               }
@@ -667,9 +663,9 @@ const make = Effect.gen(function* () {
                       generation !== undefined &&
                       (joined !== undefined || (observed.id === assistant?.id && hasText(observed)))
                     ) {
-                      const entries = yield* admissions.list(recovery.pluginID)
+                      const entries = yield* admissions.forChild(recovery.childSessionID, generation)
                       for (const entry of entries) {
-                        if (entry.childSessionID === recovery.childSessionID && entry.generation === generation)
+                        if (entry.pluginID === recovery.pluginID)
                           yield* admissions.put({ ...entry, outputModel: observed.model })
                       }
                     }
