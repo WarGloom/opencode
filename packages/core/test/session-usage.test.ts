@@ -12,6 +12,30 @@ const costs = [
   },
 ]
 
+test("reads cache-write lifetimes from Anthropic and OpenAI provider usage", () => {
+  const anthropic = (oneHour: number, fiveMinutes: number) =>
+    new Usage({
+      native: {
+        anthropic: { cache_creation: { ephemeral_1h_input_tokens: oneHour, ephemeral_5m_input_tokens: fiveMinutes } },
+      },
+    })
+  const openai = (thirtyMinutes: number, twelveHours: number) =>
+    new Usage({
+      native: {
+        gateway: {
+          prompt_tokens_details: {
+            cache_write_tokens_details: { ttl_30m_tokens: thirtyMinutes, ttl_12h_tokens: twelveHours },
+          },
+        },
+      },
+    })
+  expect(SessionUsage.cacheTTL(anthropic(20_000, 1_000), "anthropic")).toBe("1h")
+  expect(SessionUsage.cacheTTL(anthropic(0, 1_000), "anthropic")).toBe("5m")
+  expect(SessionUsage.cacheTTL(openai(1_000, 20_000), "gateway")).toBe("30m")
+  expect(SessionUsage.cacheTTL(openai(0, 20_000), "gateway")).toBe("12h")
+  expect(SessionUsage.cacheTTL(openai(0, 0), "gateway")).toBeUndefined()
+})
+
 test("prices the tokens from the catalog when the endpoint reports no cost", () => {
   expect(SessionUsage.record(new Usage({ nonCachedInputTokens: 1_000_000 }), costs).cost).toBe(Money.USD.make(1))
 })
