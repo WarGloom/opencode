@@ -5,7 +5,7 @@ import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
 import { ServiceDrain } from "../service-drain.js"
-import { decide, fallback, headers, probeResult, same } from "../service-probe.js"
+import { decide, fallback, headers, probeResult, processExists, same, unresponsiveService } from "../service-probe.js"
 
 export * from "../service.js"
 export { headers, ServiceDrain }
@@ -44,13 +44,13 @@ export const incumbent = Effect.fn("service.incumbent")(function* (
 })
 
 // Idempotent ensure-running: reuses a healthy compatible server, replaces a
-// version-mismatched one, and otherwise spawns small contenders until a server
-// becomes discoverable. A contender is never killed merely for slow startup.
+// version-mismatched one, and waits for any live owner whose probe times out.
 /** Ensure a healthy, compatible local service is running. */
 export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOptions = {}) {
   const timing = ensureTiming(options)
   const pool = contenderPool(timing)
   let timeouts: { readonly info: Info; readonly count: number } | undefined
+  let waitingFor: number | undefined
   let announced = false
   const announce = (reason: "missing" | "version-mismatch", previousVersion?: string) =>
     Effect.sync(() => {
@@ -73,7 +73,14 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     const registration = yield* registered(options.file, timing.requestTimeout)
     const info = registration.info
     const service = registration.service
-    if (registration.timedOut && info !== undefined) {
+    const running = service === undefined && info !== undefined && processExists(info.pid)
+    waitingFor = undefined
+    if (registration.timedOut && info !== undefined && running) {
+      if (!pool.owns(info.pid)) {
+        timeouts = undefined
+        waitingFor = info.pid
+        return Option.none()
+      }
       timeouts = {
         info,
         count: timeouts !== undefined && same(timeouts.info, info) ? timeouts.count + 1 : 1,
@@ -108,7 +115,7 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
 
     const failed = pool.reap()
     if (failed !== undefined) return yield* Effect.fail(failed)
-    if (pool.shouldRecruit(info !== undefined)) {
+    if (pool.shouldRecruit(running)) {
       yield* announce("missing")
       pool.add(yield* spawnContender)
     }
@@ -123,7 +130,11 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     Effect.ensuring(Effect.sync(() => pool.releaseAll())),
   )
   if (Option.isNone(found))
-    return yield* Effect.fail(pool.failure() ?? new Error("Timed out waiting for the background service to start"))
+    return yield* Effect.fail(
+      waitingFor === undefined
+        ? (pool.failure() ?? new Error("Timed out waiting for the background service to start"))
+        : unresponsiveService(waitingFor),
+    )
   return found.value.endpoint
 })
 

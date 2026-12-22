@@ -138,13 +138,19 @@ test("recovers when the starting service it waits for is stopped", async () => {
   expect(endpoint.url).toBe(replacement.url)
 })
 
-test("replaces a crashed service whose registration names a dead process", async () => {
+test.each(["dead", "reused"])("replaces a crashed service with a %s registered PID", async (pidState) => {
   await using fixture = await serviceFixture()
   const registration = fixture.registration
   const crashed = fixture.spawn("graceful")
   await fixture.waitForFile()
   crashed.kill("SIGKILL")
   await crashed.exited
+  const unrelated = pidState === "reused" ? fixture.spawn("controlled") : undefined
+  if (unrelated !== undefined) {
+    await fixture.waitForStarts(1)
+    const original = await Bun.file(registration).json()
+    await Bun.write(registration, JSON.stringify({ ...original, pid: unrelated.pid }))
+  }
 
   const starts: EnsureReason[] = []
   const endpoint = await run(
@@ -161,7 +167,8 @@ test("replaces a crashed service whose registration names a dead process", async
   const replacement = await Bun.file(registration).json()
   fixture.track(replacement.pid)
 
-  expect(replacement.pid).not.toBe(crashed.pid)
+  expect(replacement.pid).not.toBe(unrelated?.pid ?? crashed.pid)
+  if (unrelated !== undefined) expect(unrelated.exitCode).toBeNull()
   expect(endpoint.url).toBe(replacement.url)
   expect(starts).toEqual(["missing"])
 })
@@ -176,30 +183,6 @@ test("reports a failed registered service without spawning", async () => {
     "Background service failed to start",
   )
   expect(process.exitCode).toBe(null)
-})
-
-test("evicts an unresponsive registered service before starting its replacement", async () => {
-  await using fixture = await serviceFixture()
-  const registration = fixture.registration
-  const existing = fixture.spawn("hanging")
-  await fixture.waitForFile()
-  const original = await Bun.file(registration).json()
-
-  const endpoint = await run(
-    ensure({
-      file: registration,
-      version: "test",
-      command: fixture.command("delayed", "10"),
-    }),
-  )
-  const replacement = await Bun.file(registration).json()
-  fixture.track(replacement.pid)
-
-  expect((await Bun.file(registration + ".requests").text()).trim().split("\n")).toHaveLength(3)
-  expect(await existing.exited).toBe(stoppedExitCode)
-  expect(replacement.pid).not.toBe(original.pid)
-  expect(endpoint.url).toBe(replacement.url)
-  expect(await status(endpoint.url)).toMatchObject({ version: "test", pid: replacement.pid })
 })
 
 test("signals an unresponsive registered service process", async () => {
