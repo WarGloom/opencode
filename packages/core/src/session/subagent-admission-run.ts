@@ -77,6 +77,7 @@ export const make = Effect.gen(function* () {
     )
     if (background === undefined || background.status === "running") return entry
     const outcome = yield* subagents.settle({
+      id: entry.childSessionID,
       generation: entry.generation,
       status: background.status,
       output: background.output,
@@ -89,10 +90,8 @@ export const make = Effect.gen(function* () {
 
   const find = Effect.fn(function* (pluginID: string, target: Target) {
     if ("admissionID" in target) return yield* admissions.get(pluginID, target.admissionID)
-    const entries = yield* admissions.list(pluginID)
-    return entries.find(
-      (entry) => entry.childSessionID === target.run.childSessionID && entry.generation === target.run.generation,
-    )
+    const entries = yield* admissions.forChild(target.run.childSessionID, target.run.generation)
+    return entries.find((entry) => entry.pluginID === pluginID)
   })
   const requireEntry = Effect.fn(function* (pluginID: string, target: Target) {
     const recorded = yield* find(pluginID, target)
@@ -211,10 +210,7 @@ export const make = Effect.gen(function* () {
             reason: "Start does not match accepted skills",
           })
         const active = yield* subagents.current(entry.childSessionID)
-        const peers = yield* admissions.list()
-        const owner = peers.find(
-          (peer) => peer.childSessionID === entry.childSessionID && peer.generation === active?.generation,
-        )
+        const owner = active && (yield* admissions.forChild(entry.childSessionID, active.generation)).at(0)
         if (
           active?.status === "running" &&
           (owner?.pluginID !== pluginID || owner.start?.completion !== input.completion)
@@ -256,6 +252,7 @@ export const make = Effect.gen(function* () {
         if (background !== undefined && background.status !== "running" && background.recovery.kind === "subagent") {
           // The notification ID is shared with notify, so the report that wins must already carry the undelivered note.
           const outcome = yield* subagents.settle({
+            id: entry.childSessionID,
             generation: input.run.generation,
             status: background.status,
             output: background.output,
@@ -292,9 +289,7 @@ export const make = Effect.gen(function* () {
     const peers =
       entry.generation === undefined
         ? [entry]
-        : (yield* admissions.list(pluginID)).filter(
-            (peer) => peer.childSessionID === entry.childSessionID && peer.generation === entry.generation,
-          )
+        : (yield* admissions.forChild(entry.childSessionID, entry.generation)).filter((peer) => peer.pluginID === pluginID)
     const pending = entry.status === "authorizing" ? [] : yield* sessions.inbox(entry.childSessionID)
     for (const peer of peers) {
       if (peer.start !== undefined && pending.some((item) => item.id === peer.start?.promptID))
@@ -341,8 +336,10 @@ export const make = Effect.gen(function* () {
         }
     yield* admissions.put(cancelled)
     if (revoke) {
-      const bound = (yield* admissions.list(pluginID)).filter(
+      // `anchorFor` accepts a team generation only for the anchor's own child session.
+      const bound = (yield* admissions.forChild(entry.childSessionID)).filter(
         (peer) =>
+          peer.pluginID === pluginID &&
           !terminal(peer.status) &&
           peer.invocation.kind === "team" &&
           peer.invocation.provisioningAdmissionID === entry.admissionID,
