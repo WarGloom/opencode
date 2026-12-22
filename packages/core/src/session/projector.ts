@@ -17,6 +17,7 @@ import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
 import { InstructionState } from "./instruction-state.js"
+import { invalidateInstructionLedger } from "./instruction-ledger.js"
 import { ToolState } from "./tool-state.js"
 import { SessionBlob } from "./blob.js"
 import {
@@ -1101,6 +1102,7 @@ function projectSession(
       return Effect.gen(function* () {
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
+        invalidateInstructionLedger(db, event.data.sessionID)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:
@@ -1291,6 +1293,7 @@ function projectSession(
           .get()
           .pipe(Effect.orDie)
         if (!boundary) return yield* Effect.die(new Error(`Revert boundary message not found: ${event.data.to}`))
+        invalidateInstructionLedger(db, event.data.sessionID)
         yield* db
           .delete(SessionMessageTable)
           .where(
