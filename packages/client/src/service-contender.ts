@@ -85,6 +85,11 @@ export function contenderPool(timing: EnsureTiming) {
     serviceAnswered() {
       spawnDelay = timing.spawnDelay
     },
+    owns(pid: number) {
+      return [...contenders].some(
+        (item) => item.child.pid === pid && item.child.exitCode === null && item.child.signalCode === null,
+      )
+    },
     /**
      * The owner `pid` was replaced. Drop its attempt and any finished ones, forget their
      * failure, and restart the spawn clock.

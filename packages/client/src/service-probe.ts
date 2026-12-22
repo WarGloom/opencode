@@ -49,6 +49,23 @@ export function same(left: Info, right: Info) {
   return left.id === right.id && left.version === right.version && left.url === right.url && left.pid === right.pid
 }
 
+/** A timed-out probe cannot distinguish a busy owner from a hung one. */
+export function unresponsiveService(pid: number) {
+  return new Error(
+    `Background service (PID ${pid}) is not responding. If it remains unresponsive, run \`opencode service restart\`.`,
+  )
+}
+
+export function processExists(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    return process.kill(pid, 0)
+  } catch (error) {
+    // Only ESRCH proves absence. In particular, EPERM does not mean the PID is free.
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH")
+  }
+}
+
 /** Ask a registered owner for its health and classify the answer. */
 export async function probeResult(info: Info, timeout = defaultEnsureTiming.requestTimeout) {
   const endpoint = {

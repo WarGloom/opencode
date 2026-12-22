@@ -12,12 +12,45 @@ const clients = [
   { name: "Promise", ensure: accelerate(ensure), stop },
   {
     name: "Effect",
-    ensure: (options: EnsureOptions) => Effect.runPromise(effect(options).pipe(Effect.provide(NodeFileSystem.layer))),
+    ensure: (options: EnsureOptions, timing?: Parameters<typeof effect>[1]) =>
+      Effect.runPromise(effect(options, timing).pipe(Effect.provide(NodeFileSystem.layer))),
     stop: (options: StopOptions) => Effect.runPromise(Service.stop(options).pipe(Effect.provide(NodeFileSystem.layer))),
   },
 ]
 
 for (const client of clients) {
+  test(`${client.name} leaves a live, unresponsive registered service intact at the wait limit`, async () => {
+    await using fixture = await serviceFixture()
+    const owner = fixture.spawn("hanging")
+    const file = fixture.registration
+    await fixture.waitForFile()
+    const original = await Bun.file(file).json()
+    const handoff = file + ".pty-handoff"
+    await Bun.write(handoff, "pending handoff")
+    const starts: EnsureReason[] = []
+
+    const error = await client
+      .ensure(
+        {
+          file,
+          command: fixture.command("record-start"),
+          onStart: (reason) => starts.push(reason),
+        },
+        { promiseTimeout: 800, spawnDelay: 250 },
+      )
+      .catch((error: unknown) => error)
+
+    expect(await fixture.signal()).toBeUndefined()
+    expect(owner.exitCode).toBeNull()
+    expect(await Bun.file(file).json()).toEqual(original)
+    expect(await Bun.file(handoff).text()).toBe("pending handoff")
+    expect(starts).toEqual([])
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw error
+    expect(error.message).toContain(String(owner.pid))
+    expect(error.message).toContain("opencode service restart")
+  })
+
   for (const policy of [
     { name: "no version requirement", version: undefined },
     { name: "matching exact version", version: "test" },
