@@ -45,13 +45,14 @@ export const registry = {
     "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
   sidebar_multi_select:
     "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
+  idle_compaction: "Summarize long cached sessions during idle time and use the summary when the session resumes.",
 } as const satisfies Record<string, string>
 export type Key = keyof typeof registry
 
 /** Flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI. */
 export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "sidebar_multi_select"]
 
-export const optInOnly: ReadonlySet<Key> = new Set(["todo", "model_speeds"])
+export const optInOnly: ReadonlySet<Key> = new Set(["todo", "model_speeds", "idle_compaction"])
 
 /** Flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say. */
 export const localOnly: ReadonlySet<Key> = new Set(["opencode_api"])

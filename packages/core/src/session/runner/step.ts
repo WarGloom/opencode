@@ -22,7 +22,10 @@ import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { SessionRunnerRetry } from "./retry.js"
 
 export type Outcome = Data.TaggedEnum<{
-  Completed: { readonly needsContinuation: boolean }
+  Completed: {
+    readonly needsContinuation: boolean
+    readonly cache?: { readonly started: number; readonly ttl?: string }
+  }
   Retry: {
     readonly error: SessionError.Error
     readonly decision: SessionRunnerRetry.Decision
@@ -444,7 +447,10 @@ export const make = Effect.gen(function* () {
         // A tool-calls finish that carried no tool calls is as empty as a bare stop.
         if ((record.finish?.finish === "stop" || record.finish?.finish === "tool-calls") && !record.hasVisibleOutput)
           return Outcome.EmptyResponse()
-        return Outcome.Completed({ needsContinuation })
+        return Outcome.Completed({
+          needsContinuation,
+          cache: { started, ttl: SessionUsage.cacheTTL(record.finish?.usage, metadataKey) },
+        })
       }),
     )
   }, Effect.scoped)

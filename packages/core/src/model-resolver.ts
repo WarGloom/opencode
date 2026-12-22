@@ -138,6 +138,7 @@ export interface Resolved {
   readonly cost: Info["cost"]
   /** Catalog token limits used by Core for context management. */
   readonly limit: Info["limit"]
+  readonly family?: Info["family"]
   /** Model policy overrides the provider policy; omitted means summary compaction. */
   readonly compaction?: Provider.Compaction
   /** Prompt-cache settings from the provider, model and variant; omitted keeps the provider defaults. */
@@ -681,6 +682,7 @@ export const layer = Layer.effect(
         capabilities: selected.capabilities,
         cost: selected.cost,
         limit: selected.limit,
+        family: selected.family,
         compaction: runtimeInfo.settings?.compaction,
         cache: runtimeInfo.settings?.cache,
         // The WebSocket transport can't present a client certificate, so `tls` keeps the model on HTTP.

@@ -243,7 +243,7 @@ describe("ClaudeAgentPlugin models", () => {
     }),
   )
 
-  it.live("applies Claude context caps to subscription aliases and resolved IDs without prices", () =>
+  it.live("keeps full Claude context for subscription aliases and resolved IDs without prices", () =>
     Effect.gen(function* () {
       const plugin = yield* Plugin.Service
       yield* ClaudeContextCapsPlugin.effect(yield* PluginHost.make(plugin, ClaudeContextCapsPlugin.id))
@@ -277,9 +277,9 @@ describe("ClaudeAgentPlugin models", () => {
       expect(find(models, "us.anthropic.claude-3-5-haiku-20241022").family).toBe(Model.Family.make("claude-haiku"))
       expect(find(models, "preview").family).toBe(Model.Family.make("claude-next"))
       expect(find(models, "preview").cost).toEqual([])
-      expect(find(models, "preview").limit.context).toBe(432_000)
-      expect(find(models, "work").limit.context).toBe(432_000)
-      expect(find(models, "haiku").limit.context).toBe(432_000)
+      expect(find(models, "preview").limit.context).toBe(1_000_000)
+      expect(find(models, "work").limit.context).toBe(1_000_000)
+      expect(find(models, "haiku").limit.context).toBe(1_000_000)
       expect(find(models, "custom").limit.context).toBe(1_000_000)
     }),
   )

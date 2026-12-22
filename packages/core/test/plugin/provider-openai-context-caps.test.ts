@@ -179,20 +179,23 @@ describe("OpenAIContextCapsPlugin", () => {
 })
 
 describe("ClaudeContextCapsPlugin", () => {
-  it.effect("caps 1M Claude models from any provider and leaves smaller windows alone", () =>
+  it.effect("keeps 1M Claude windows and preserves the cap for other large Claude windows", () =>
     Effect.gen(function* () {
       const catalog = yield* Provider.Service
-      const models: [string, string, string, number, number?][] = [
+      const models: [string, string, string | undefined, number, number?][] = [
         ["anthropic", "claude-opus-5-5", "claude-opus", 1_000_000],
         ["openrouter", "anthropic/claude-sonnet-5", "claude-sonnet", 1_000_000],
         ["anthropic", "claude-haiku-5", "claude-haiku", 200_000],
         ["anthropic", "claude-sonnet-5", "claude-sonnet", 1_000_000, 400_000],
         ["openrouter", "google/gemini-4-neon", "gemini", 1_000_000],
+        ["anthropic", "claude-opus-5-6-fast", "claude-opus", 1_000_000, 1_000_000],
+        ["anthropic", "claude-opus-5", undefined, 1_000_000],
+        ["anthropic", "claude-limited", "claude-opus", 800_000],
       ]
       yield* catalog.transform((catalog) => {
         for (const [providerID, id, family, context, input] of models)
           catalog.models.update(Provider.ID.make(providerID), Model.ID.make(id), (model) => {
-            model.family = Model.Family.make(family)
+            model.family = family === undefined ? undefined : Model.Family.make(family)
             model.limit = { context, input, output: 64_000 }
           })
       })
@@ -200,18 +203,21 @@ describe("ClaudeContextCapsPlugin", () => {
       yield* ClaudeContextCapsPlugin.effect(yield* PluginHost.make(plugin, "test"))
 
       const registry = yield* Model.Service
-      const limits = yield* Effect.forEach(models, ([providerID, id]) =>
-        registry.get(Provider.ID.make(providerID), Model.ID.make(id)).pipe(Effect.map((model) => model?.limit)),
+      const registered = yield* Effect.forEach(models, ([providerID, id]) =>
+        registry.get(Provider.ID.make(providerID), Model.ID.make(id)),
       )
-      const capped = { context: 432_000, output: 64_000 }
-      expect(limits).toEqual([
-        capped,
-        capped,
+      const million = { context: 1_000_000, output: 64_000 }
+      expect(registered.map((model) => model?.limit)).toEqual([
+        million,
+        million,
         { context: 200_000, output: 64_000 },
         { context: 1_000_000, input: 400_000, output: 64_000 },
-        { context: 1_000_000, output: 64_000 },
+        million,
+        { ...million, input: 1_000_000 },
+        million,
+        { context: 432_000, output: 64_000 },
       ])
-      expect(SessionCompaction.calculateCeiling(capped, undefined)).toBe(367_200)
+      expect(SessionCompaction.calculateCeiling(million, undefined)).toBe(850_000)
     }),
   )
 
