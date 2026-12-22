@@ -19,7 +19,7 @@ import { Permission } from "../permission.js"
 import { SessionEvent } from "./event.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionSchema } from "./schema.js"
-import { previouslyInjected, references } from "./instruction-ledger.js"
+import { references } from "./instruction-ledger.js"
 import { InstructionState } from "./instruction-state.js"
 
 // Guidance belongs in context; a file this large is not guidance, so it is skipped instead of crowding out history.
@@ -322,13 +322,13 @@ const layer = Layer.effect(
         ).effect !== "deny"
       const ambient = paths.size > 0 ? yield* discovery.list() : []
       const allowed = eligible([...paths], Array.isArray(ambient) ? ambient : []).filter(canRead)
-      const active = yield* previouslyInjected(db, input.sessionID).pipe(Effect.orDie)
       const hashes = yield* Ref.updateAndGet(
         readHashes,
         (current) =>
           new Map(
             [...current].filter(
-              ([key]) => !key.startsWith(`${input.sessionID}:`) || active.has(key.slice(input.sessionID.length + 1)),
+              ([key]) =>
+                !key.startsWith(`${input.sessionID}:`) || ledger.active.has(key.slice(input.sessionID.length + 1)),
             ),
           ),
       )

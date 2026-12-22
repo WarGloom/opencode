@@ -501,26 +501,26 @@ export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
   return yield* Effect.forEach(rows, decodeMessageRow, { concurrency: 1 })
 })
 
-export const visibleStart = Effect.fn("SessionHistory.visibleStart")(function* (
+export const instructionWindow = Effect.fn("SessionHistory.instructionWindow")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
   const compaction = yield* latestCompaction(db, sessionID, "latest")
-  if (!compaction) return undefined
+  if (!compaction) return { checkpoint: undefined, visible: undefined }
   const keepID = (yield* db
     .select({ keepID: sql<unknown>`json_extract(${SessionMessageTable.data}, '$.metadata.keepID')` })
     .from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.seq, compaction.seq)))
     .get()
     .pipe(Effect.orDie))?.keepID
-  if (!Schema.is(SessionMessage.ID)(keepID)) return compaction.seq
+  if (!Schema.is(SessionMessage.ID)(keepID)) return { checkpoint: compaction.seq, visible: compaction.seq }
   const kept = yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
     .get()
     .pipe(Effect.orDie)
-  return kept?.seq ?? compaction.seq
+  return { checkpoint: compaction.seq, visible: kept?.seq ?? compaction.seq }
 })
 
 /**
