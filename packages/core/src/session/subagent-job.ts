@@ -48,6 +48,8 @@ export interface Interface {
   background: (recovery: Recovery) => Effect.Effect<void>
   notify: (recovery: Recovery, startedAt: number) => Effect.Effect<void>
   current: (childSessionID: Session.ID) => Effect.Effect<Job.Info | undefined>
+  /** Settles the child's running rows that no Job or admission owns any more; see `settleOrphans`. */
+  readonly settleOrphans: (childSessionID: string) => Effect.Effect<void>
   readonly join: (
     recovery: Recovery,
     promptID: SessionMessage.ID,
@@ -140,6 +142,43 @@ export function start(
     ),
   })
 }
+
+/**
+ * Settles running plugin rows whose generation can no longer end by itself: this process runs no Job for it, and no
+ * accepted or running admission lets its plugin start it again. The parent gets no report. A completion group only
+ * stops waiting for the member, which wakes the parent when its other members already reported.
+ */
+export const settleOrphans = Effect.fnUntraced(function* (
+  deps: {
+    readonly jobs: Job.Interface
+    readonly admissions: Pick<SubagentAdmissionStore.Service["Service"], "forChild">
+    readonly poke: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  },
+  childSessionID?: string,
+) {
+  const settled: Recovery[] = []
+  for (const { id, notificationID, status, recovery } of yield* deps.jobs.pendingBackground) {
+    if (status !== "running" || recovery.kind !== "subagent" || recovery.pluginID === undefined) continue
+    if (childSessionID !== undefined && recovery.childSessionID !== childSessionID) continue
+    const entries = yield* deps.admissions.forChild(recovery.childSessionID, recovery.generation)
+    if (
+      entries.some(
+        (entry) =>
+          entry.pluginID === recovery.pluginID && (entry.status === "accepted" || entry.status === "running"),
+      )
+    )
+      continue
+    const live = yield* deps.jobs.get(id)
+    if (live?.status === "running" && live.notificationID === notificationID) continue
+    const parentID = recovery.parentSessionID
+    const member = yield* deps.jobs.completionMember(parentID, recovery.childSessionID, notificationID)
+    const wake = member !== undefined && (yield* deps.jobs.finishCompletionMember(parentID, member, false))
+    yield* deps.jobs.completeBackground(notificationID)
+    if (wake) yield* deps.poke(parentID)
+    settled.push(recovery)
+  }
+  return settled
+})
 
 /** Restores an unclaimed running subagent row after restart as a held job with its existing notification id. */
 export function rehydrate(
@@ -772,6 +811,8 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.setContext(context)),
     settle,
     current,
+    settleOrphans: (childSessionID) =>
+      settleOrphans({ jobs, admissions, poke: execution.poke }, childSessionID).pipe(Effect.asVoid),
     join: Effect.fn("SubagentJob.join")(function* (recovery, promptID, publish) {
       const info = yield* jobs.get(recovery.childSessionID)
       if (

@@ -29,6 +29,7 @@ import { SubagentAdmissionStore } from "./subagent-admission-store.js"
 import { SubagentJob } from "./subagent-job.js"
 import { SubagentCompletion } from "./subagent-completion.js"
 import { SubagentSteer } from "./subagent-steer.js"
+import { SessionStopTree } from "./stop-tree.js"
 
 export interface Interface {
   readonly acceptSkills: (
@@ -62,6 +63,7 @@ export const make = Effect.gen(function* () {
   const jobs = yield* Job.Service
   const drains = yield* SessionDrain.Service
   const subagents = yield* SubagentJob.Service
+  const { stopTree } = SessionStopTree.make(sessions, jobs)
   const steer = yield* SubagentSteer.make
   const acceptSkills = yield* SubagentAdmissionSkills.make
   const resolve = (entry: SubagentAdmissionStore.Entry, outcome: "started" | "cancelled") =>
@@ -318,6 +320,8 @@ export const make = Effect.gen(function* () {
           if (!member) yield* jobs.completeBackground(cancelled.notificationID)
         }
       }
+      // After a restart the row can outlive its Job: a recovery that failed before `ready` never started one.
+      yield* subagents.settleOrphans(entry.childSessionID)
     }
     yield* admissions.cancelAuthorization(
       pluginID,
@@ -353,9 +357,13 @@ export const make = Effect.gen(function* () {
     return SubagentAdmission.receipt(cancelled)
   })
   const cancel = Effect.fn(function* (pluginID: string, target: Target) {
-    return yield* admissions.serialized(
+    const receipt = yield* admissions.serialized(
       requireEntry(pluginID, target).pipe(Effect.flatMap((entry) => cancelEntry(pluginID, entry))),
     )
+    // A revoked member never works again, so its own background work must not wake it. This waits for the child to
+    // stop, and its running tools can need the lock, so it runs after the lock is released. A retry repeats it.
+    if (receipt.revoked) yield* stopTree(receipt.childSessionID)
+    return receipt
   })
   return {
     acceptSkills,

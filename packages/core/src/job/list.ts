@@ -98,7 +98,10 @@ function toItem(input: {
 }
 
 /** The listed shape of one live job. */
-export function item(info: Info, recovery: Recovery): Job.Info {
+export function item(
+  info: Pick<Info, "id" | "status" | "title" | "started_at" | "completed_at" | "progress">,
+  recovery: Recovery,
+): Job.Info {
   return toItem({
     id: info.id,
     status: info.status,

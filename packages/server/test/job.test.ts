@@ -4,7 +4,9 @@ import { expect } from "bun:test"
 import { OpenCode } from "@opencode/client"
 import { Database } from "@opencode/core/database/database"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Deferred, Effect, Layer } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -253,5 +255,70 @@ it.live("cancels background jobs quietly when asked, and emits a cancelled notic
     expect(yield* jobs.get("sh_quiet")).toBeUndefined()
     expect(yield* jobs.get("sh_default")).toMatchObject({ status: "cancelled" })
     expect(yield* jobs.get("sh_false")).toMatchObject({ status: "cancelled" })
+  }),
+)
+
+it.live("cancels the listed row of an ended plugin subagent that no live job owns", () =>
+  Effect.gen(function* () {
+    const dir = (yield* tmpdirScoped("opencode-job-orphan-api-")).path
+    const global = path.join(dir, "global")
+    const project = path.join(dir, "project")
+    yield* Effect.promise(() => Promise.all([global, project].map((item) => fs.mkdir(item, { recursive: true }))))
+
+    const captured = yield* Deferred.make<Database.Interface>()
+    const jobNode = makeGlobalNode({
+      service: Job.Service,
+      layer: Layer.effect(
+        Job.Service,
+        Database.Service.pipe(
+          Effect.tap((database) => Deferred.succeed(captured, database)),
+          Effect.andThen(Job.make),
+        ),
+      ),
+      deps: [Database.node],
+    })
+    const handler = yield* ServerFetch.make(
+      {
+        app: { version: "test" },
+        database: { path: path.join(dir, "opencode.db") },
+        config: { directory: global, project: false, claude: false },
+        models: { fetch: false },
+        fs: { filewatcher: false },
+      },
+      { overrides: [Job.node.replace(jobNode)] },
+    )
+    const { db } = yield* Deferred.await(captured)
+    const api = client(handler)
+    const parent = yield* Effect.promise(() => api.session.create({ location: { directory: project } }))
+    const child = yield* Effect.promise(() => api.session.create({ parentID: parent.id }))
+    const parentSessionID = Session.ID.make(parent.id)
+    const childSessionID = Session.ID.make(child.id)
+    yield* db
+      .insert(JobTable)
+      .values({
+        notification_id: SessionMessage.ID.create(),
+        id: child.id,
+        session_id: parentSessionID,
+        child_session_id: childSessionID,
+        kind: "subagent",
+        status: "running",
+        recovery: {
+          kind: "subagent",
+          parentSessionID,
+          childSessionID,
+          agent: "explore",
+          description: "ended",
+          pluginID: "test-plugin",
+          generation: "ended",
+        },
+      })
+      .run()
+    expect(yield* Effect.promise(() => api.experimental.job.list({ sessionID: parent.id }))).toMatchObject([
+      { id: child.id, status: "running" },
+    ])
+
+    yield* Effect.promise(() => api.experimental.job.cancel({ id: child.id }))
+
+    expect(yield* Effect.promise(() => api.experimental.job.list({ sessionID: parent.id }))).toEqual([])
   }),
 )

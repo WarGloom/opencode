@@ -1002,21 +1002,29 @@ export const make = Effect.gen(function* () {
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
         const row = yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).returning({
-            id: JobTable.id, kind: JobTable.kind, sessionID: JobTable.session_id, title: JobTable.title,
-            status: JobTable.status, started: JobTable.time_created,
+            id: JobTable.id, kind: JobTable.kind, title: JobTable.title,
+            status: JobTable.status, started: JobTable.time_created, recovery: JobTable.recovery,
           }).get().pipe(Effect.orDie)
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
         if (!entry) {
-          // A reconnecting client can list a detached script before restart recovery acknowledges its cancellation.
-          if (row?.kind === "codemode" && row.status === "running" && !jobs.has(row.id)) {
-            yield* updated({
-              kind: "codemode",
-              id: row.id,
-              sessionID: row.sessionID,
-              status: "cancelled",
-              time: { started: row.started, completed: yield* Clock.currentTimeMillis },
-              ...(row.title === null ? {} : { title: row.title }),
-            })
+          // Clients can list a detached script or subagent whose row no live job owns, so tell them it ended.
+          if (
+            (row?.kind === "codemode" || row?.kind === "subagent") &&
+            row.status === "running" &&
+            jobs.get(row.id)?.info.status !== "running"
+          ) {
+            yield* updated(
+              JobList.item(
+                {
+                  id: row.id,
+                  status: "cancelled",
+                  title: row.title ?? undefined,
+                  started_at: row.started,
+                  completed_at: yield* Clock.currentTimeMillis,
+                },
+                row.recovery,
+              ),
+            )
           }
           return jobs
         }
