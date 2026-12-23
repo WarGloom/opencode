@@ -22,6 +22,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { recordedSql } from "./fixture/recorded-sql"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -35,6 +36,37 @@ const partRows = Config.testLayer([
     info: new Info({ experimental: new ConfigExperimental.Info({ part_rows: true }) }),
   }),
 ])
+
+const recorded = recordedSql()
+const recordedStore = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Database.node, SessionStore.node]), [
+    Database.node.replace(Database.configuredClient(recorded.layer)),
+  ]),
+)
+
+recordedStore.effect("walks the abandoned subtree only once when clearing its claims", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const store = yield* SessionStore.Service
+    const directory = AbsolutePath.make("/project")
+    const id = Session.ID.make("ses_orphan")
+    yield* db.insert(ProjectTable).values({ id: Project.ID.global, worktree: directory, sandboxes: [] }).run()
+    yield* db.insert(SessionTable).values({
+      id,
+      parent_id: Session.ID.make("ses_deleted_parent"),
+      project_id: Project.ID.global,
+      directory,
+      slug: "test",
+      version: "test",
+      time_suspended: 1,
+    }).run()
+    recorded.statements.length = 0
+
+    expect(yield* store.abandonSubtrees({})).toEqual([id])
+    expect(recorded.statements.filter((statement) => /\bWITH\s+RECURSIVE\b/i.test(statement.query))).toHaveLength(1)
+    expect(yield* store.listSuspended()).toEqual([])
+  }),
+)
 
 const seedSessions = (rows: { id: string; updated: number; title?: string }[]) =>
   Effect.gen(function* () {
