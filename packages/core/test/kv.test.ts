@@ -10,6 +10,23 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(LayerNode.compile(LayerNode.group([KV.node, Database.node])))
 
 describe("KV", () => {
+  it.effect("archives only the value observed before a concurrent update", () =>
+    Effect.gen(function* () {
+      const kv = yield* KV.Service
+      if (!kv.move) throw new Error("SQLite KV does not expose move")
+      const move = { from: "live", to: "archive", expected: { state: "finished" } }
+      yield* kv.set(move.from, move.expected)
+      yield* kv.set(move.from, { state: "running" })
+      expect(yield* kv.move(move)).toBe(false)
+      expect(yield* kv.get(move.from)).toEqual({ state: "running" })
+      expect(yield* kv.get(move.to)).toBeUndefined()
+
+      yield* kv.set(move.from, move.expected)
+      expect(yield* kv.move(move)).toBe(true)
+      expect(yield* kv.get(move.from)).toBeUndefined()
+      expect(yield* kv.get(move.to)).toEqual(move.expected)
+    }),
+  )
   it.effect("stores, replaces, and removes JSON values", () =>
     Effect.gen(function* () {
       const kv = yield* KV.Service

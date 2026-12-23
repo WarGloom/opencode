@@ -9,6 +9,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { SubagentAdmissionRun } from "@opencode/core/session/subagent-admission-run"
@@ -63,6 +64,45 @@ const restartOwnership = Effect.fnUntraced(function* (llm: TestLLM.TestInterface
 })
 
 describe("subagent admission lifecycle", () => {
+  it.live("finds a completed generation in the outbox and admits its report once", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent, bus } = yield* admissionFixture
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "owed", target: { kind: "create" } })
+      const store = yield* SubagentAdmissionStore.Service
+      const entry = yield* store.get("lifetime-owner", prepared.admissionID)
+      if (!entry) throw new Error("Missing prepared admission")
+      const run = { childSessionID: entry.childSessionID, generation: "retained-report" }
+      const notificationID = SessionMessage.ID.make("msg_subagent_retained-report")
+      yield* store.put({ ...entry, status: "completed", generation: run.generation })
+      const db = (yield* Database.Service).db
+      // This is the durable state after settlement and before report admission.
+      yield* db.insert(JobTable).values({
+        id: run.childSessionID, notification_id: notificationID, session_id: parent.id, child_session_id: run.childSessionID,
+        kind: "subagent", status: "completed", output: "result",
+        recovery: { ...run, kind: "subagent", pluginID: "lifetime-owner", admissionID: entry.admissionID,
+          parentSessionID: parent.id, agent: entry.agent, description: "owed report", completion: "parent" },
+      }).run()
+      const notices: string[] = []
+      yield* bus.listen((event) => {
+        if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
+        const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
+        if (data.inboxID === notificationID) notices.push(data.inboxID)
+        return Effect.void
+      })
+      const locations = yield* LocationServiceMap.Service
+      const reportWork = (pluginID: string, owns: boolean) => SubagentAdmissionRun.Service.use((service) =>
+        service.recoveryWork(pluginID, () => owns),
+      ).pipe(Effect.provide(locations.get(parent.location)))
+      expect((yield* reportWork("lifetime-owner", true)).reports).toEqual([run])
+      expect((yield* reportWork("other-plugin", true)).reports).toEqual([])
+      expect((yield* reportWork("lifetime-owner", false)).reports).toEqual([])
+
+      yield* Effect.all([host.experimental.subagent.ready({ run }), host.experimental.subagent.ready({ run })], { concurrency: 2 })
+      expect((yield* reportWork("lifetime-owner", true)).reports).toEqual([])
+      expect(notices).toEqual([notificationID])
+    }),
+  )
   for (const boundary of ["drain", "recheck"] as const) {
     const completion = boundary === "drain" ? "parent" : "none"
     it.live(`releases a plugin generation after a descendant inbox blocker clears through ${boundary} (completion: ${completion})`, () =>

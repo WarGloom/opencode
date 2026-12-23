@@ -28,6 +28,7 @@ export interface Interface {
   readonly get: (key: string, options?: { onInvalid: Value }) => Effect.Effect<Value | undefined>
   readonly set: (key: string, value: Value) => Effect.Effect<void>
   readonly remove: (key: string) => Effect.Effect<void>
+  readonly move?: (input: { readonly from: string; readonly to: string; readonly expected: Value }) => Effect.Effect<boolean>
   readonly scan: (options: ScanOptions) => Effect.Effect<ScanResult>
 }
 
@@ -80,6 +81,14 @@ const layer = Layer.effect(
       }),
       remove: Effect.fn("KV.remove")(function* (key) {
         yield* db.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.orDie)
+      }),
+      move: Effect.fn("KV.move")(function* (input) {
+        const row = yield* db.get<{ key: string }>(sql`
+          UPDATE OR REPLACE ${KVTable} SET key = ${input.to}
+          WHERE key = ${input.from} AND json(value) = json(${JSON.stringify(input.expected)})
+          RETURNING key
+        `).pipe(Effect.orDie)
+        return row !== undefined
       }),
       scan: Effect.fn("KV.scan")(function* (options) {
         const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000)

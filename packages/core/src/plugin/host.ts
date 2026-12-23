@@ -956,6 +956,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
         cancel: (input) => subagentRuns.cancel(pluginID, input),
         reconcile: (input) => subagentRuns.reconcile(pluginID, input),
         ready: (input) => subagentRuns.ready(pluginID, input),
+        recoveryWork: () => subagentRuns.recoveryWork(pluginID, isCurrentLocation),
       },
     }
   }
@@ -1033,10 +1034,12 @@ export function storage(kv: KV.Interface, pluginID: string): Plugin.Context["sto
     .split("")
     .map((value) => value.charCodeAt(0).toString(16).padStart(4, "0"))
     .join("")}:`
+  const move = kv.move
   return {
     get: (key) => kv.get(namespace + key),
     set: (key, value) => kv.set(namespace + key, value),
     remove: (key) => kv.remove(namespace + key),
+    ...(move ? { move: (input) => move({ ...input, from: namespace + input.from, to: namespace + input.to }) } : {}),
     scan: (options) =>
       kv
         .scan({

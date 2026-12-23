@@ -1,5 +1,5 @@
 import type { SessionMessage } from "@opencode/schema/session-message"
-import type { AcceptSkillsInput, PrepareInput, Receipt, ReconcileInput, RunRef, StartInput, SteerInput, SteerResult, Target, WaitInput, WaitResult } from "../subagent.js"
+import type { AcceptSkillsInput, PrepareInput, Receipt, ReconcileInput, RecoveryWork, RunRef, StartInput, SteerInput, SteerResult, Target, WaitInput, WaitResult } from "../subagent.js"
 
 /** Native, plugin-scoped subagent admission. Experimental. */
 export interface SubagentDomain {
@@ -13,4 +13,6 @@ export interface SubagentDomain {
   readonly reconcile: (input?: ReconcileInput) => Promise<readonly Receipt[]>
   /** Call only after restoring occupied permits and child instructions/MCP. */
   readonly ready: (input: { readonly run: RunRef }) => Promise<Receipt>
+  /** Read active generations and outstanding reports without resuming work. */
+  readonly recoveryWork?: () => Promise<RecoveryWork>
 }

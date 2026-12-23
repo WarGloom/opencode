@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import assert from "node:assert/strict"
 import { Context, Effect, Layer, Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -7,6 +8,8 @@ import { Bus } from "@opencode/core/bus"
 import { Form } from "@opencode/core/form"
 import { Instance } from "@opencode/core/instance/service"
 import { Location } from "@opencode/core/location"
+import { KV } from "@opencode/core/kv"
+import { PluginHost } from "@opencode/core/plugin/host"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -40,6 +43,7 @@ const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
+      KV.node,
       Bus.node,
       SessionProjector.node,
       SessionStore.node,
@@ -101,6 +105,45 @@ describe("Session.remove", () => {
       expect(transportScopes.size).toBe(1)
       expect(yield* locations.keys).toEqual([])
       expect((yield* sessions.list()).data).toEqual([])
+    }),
+  )
+
+  it.live("removes only the archived tasks of deleted sessions in a closed Location", () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const sessions = yield* Session.Service
+      const locations = yield* LocationServiceMap.Service
+      const location = Location.Ref.make({ directory: AbsolutePath.make(temporary.path) })
+      const parent = yield* sessions.create({ location })
+      const direct = yield* sessions.create({ parentID: parent.id })
+      const descendant = yield* sessions.create({ parentID: parent.id })
+      const otherParent = yield* sessions.create({ location })
+      const retained = yield* sessions.create({ parentID: otherParent.id })
+      const kv = yield* KV.Service
+      const storage = PluginHost.storage(kv, "oh-my-openagent")
+      const otherPlugin = PluginHost.storage(kv, "other-plugin")
+      const archive = (id: Session.ID) => `background-task-archive/${temporary.path}/${id}`
+      for (const child of [direct, descendant, retained]) {
+        yield* storage.set(archive(child.id), { sessionId: child.id })
+      }
+      yield* otherPlugin.set(archive(descendant.id), { sessionId: descendant.id })
+
+      yield* sessions.remove(direct.id)
+      expect(yield* storage.get(archive(direct.id))).toBeUndefined()
+      yield* sessions.remove(parent.id)
+      expect(yield* storage.get(archive(descendant.id))).toBeUndefined()
+      expect(yield* storage.get(archive(retained.id))).toEqual({ sessionId: retained.id })
+      expect(yield* otherPlugin.get(archive(descendant.id))).toEqual({ sessionId: descendant.id })
+      expect(yield* locations.keys).toEqual([])
+
+      // A completion or a startup migration can try to archive after deletion.
+      const pending = `background-task/${temporary.path}/${descendant.id}`
+      const value = { sessionId: descendant.id }
+      yield* storage.set(pending, value)
+      assert(storage.move)
+      yield* storage.move({ from: pending, to: archive(descendant.id), expected: value })
+      expect(yield* storage.get(pending)).toBeUndefined()
+      expect(yield* storage.get(archive(descendant.id))).toBeUndefined()
     }),
   )
 
