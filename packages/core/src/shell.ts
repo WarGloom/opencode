@@ -201,6 +201,7 @@ export interface Interface {
   readonly stop: (id: Shell.ID, reason: StopReason) => Effect.Effect<Shell.Info, NotFoundError>
   // The daemon command a tool call started, while it is known here (including one taken back after a restart).
   readonly byToolCall: (call: ToolCall) => Effect.Effect<Shell.Info | undefined>
+  readonly awaitRecovery?: Effect.Effect<void>
   /** Present only while this Location still awaits the daemon's inventory. */
   readonly pendingRecovery?: () => Effect.Effect<void> | undefined
   readonly output: (id: Shell.ID, input?: Shell.OutputInput) => Effect.Effect<Shell.Output, NotFoundError>
@@ -283,6 +284,7 @@ const cleanupNode = makeGlobalNode({
 })
 
 interface Runs<E, Extra = {}> {
+  readonly awaitRecovery?: Effect.Effect<void>
   readonly pendingRecovery?: Interface["pendingRecovery"]
   readonly get: (id: Shell.ID) => Run | undefined
   readonly list: () => Run[]
@@ -295,12 +297,13 @@ interface Runs<E, Extra = {}> {
 
 export interface DaemonInterface {
   /**
-   * A Location's daemon commands. The first call for a Location in this server takes its commands back from the daemon.
+   * A Location's daemon commands. The first call starts recovery; callers can use the pool without waiting for it.
    * Creating one fails with `UnavailableError` only when the daemon could not be reached or started: spawning instead
    * is safe.
    */
   readonly at: (
     location: Location.Interface,
+    options?: { readonly waitForRecovery: boolean },
   ) => Effect.Effect<Runs<PersistentPty.UnavailableError | PersistentPty.RequestError>>
   /** Runs `effect` until it ends or the server stops, outliving the caller's Location (e.g. a job's completion notice). */
   readonly watch: (effect: Effect.Effect<void, unknown>) => Effect.Effect<void>
@@ -627,7 +630,7 @@ export const daemonNode = makeGlobalNode({
       const recoveryWait = yield* RecoveryWait
       const places = new Map<
         string,
-        { runs: Runs<PersistentPty.UnavailableError | PersistentPty.RequestError>; ready: Deferred.Deferred<void> }
+        Runs<PersistentPty.UnavailableError | PersistentPty.RequestError>
       >()
       // Fibers run with the server's context in its scope, so a Location closing never interrupts them.
       const fork = (effect: Effect.Effect<void>) =>
@@ -661,12 +664,12 @@ export const daemonNode = makeGlobalNode({
         }
       }
 
-      const at = Effect.fnUntraced(function* (location: Location.Interface) {
+      const at: DaemonInterface["at"] = Effect.fnUntraced(function* (location, options) {
         const key = `${location.directory}\0${location.workspaceID ?? ""}`
         const existing = places.get(key)
         if (existing) {
-          yield* Deferred.await(existing.ready).pipe(Effect.interruptible)
-          return existing.runs
+          if (options?.waitForRecovery !== false) yield* existing.awaitRecovery ?? Effect.void
+          return existing
         }
         const recovered = Deferred.makeUnsafe<void>()
         // A late list can include a command whose create reply has not arrived yet.
@@ -692,25 +695,27 @@ export const daemonNode = makeGlobalNode({
               .pipe(Effect.map(wrapPipe))
           },
         })
-        const entry = {
-          runs: {
-            ...placed.runs,
-            pendingRecovery: () => Deferred.isDoneUnsafe(recovered) ? undefined : Deferred.await(recovered),
-          },
-          ready: Deferred.makeUnsafe<void>(),
+        const ready = Deferred.makeUnsafe<void>()
+        const runs = {
+          ...placed.runs,
+          awaitRecovery: Deferred.await(ready).pipe(Effect.interruptible),
+          pendingRecovery: () => Deferred.isDoneUnsafe(recovered) ? undefined : Deferred.await(recovered),
         }
         const outputDir = path.join(global.data, DIRECTORY, location.project.id)
         // Recovery belongs to the server, not to the first caller waiting for this Location.
-        const recover = pty.listPipes().pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("failed to list shell commands to recover", { error: error.message }).pipe(Effect.as([])),
-          ),
-          Effect.flatMap((pipes) =>
+        const recover = pty.listPipes({
+          directory: location.directory,
+          workspaceID: location.workspaceID,
+          adopt: (pipes) =>
             placed.adopt(
               pipes.map((pipe) => ({ pipe, process: wrapPipe(pipe) })),
               outputDir,
               startedHere,
             ),
+        }).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            Effect.logWarning("failed to list shell commands to recover", { error: error.message }),
           ),
           Effect.onExit((exit) => Deferred.done(recovered, exit)),
           Effect.ensuring(Effect.sync(() => startedHere.clear())),
@@ -724,15 +729,15 @@ export const daemonNode = makeGlobalNode({
                 workspaceID: location.workspaceID,
               }),
           }),
-          Effect.onExit((exit) => Deferred.done(entry.ready, exit)),
+          Effect.onExit((exit) => Deferred.done(ready, exit)),
         )
-        yield* Effect.sync(() => places.set(key, entry)).pipe(
+        yield* Effect.sync(() => places.set(key, runs)).pipe(
           Effect.andThen(fork(recover)),
           Effect.andThen(fork(wait)),
           Effect.uninterruptible,
         )
-        yield* Deferred.await(entry.ready).pipe(Effect.interruptible)
-        return entry.runs
+        if (options?.waitForRecovery !== false) yield* runs.awaitRecovery
+        return runs
       })
 
       return Daemon.of({
@@ -766,8 +771,11 @@ const layer = () =>
       // Command fibers belong to the Location: closing it interrupts them, which releases (kills) their processes.
       const runFork = yield* FiberSet.makeRuntime()
       const outputDir = path.join(global.data, DIRECTORY, location.project.id)
-      // Take local commands back before returning the service so session restart recovery sees them.
-      const daemonRuns = environment.local && PersistentPty.available ? yield* daemon.at(location) : undefined
+      const daemonRuns =
+        environment.local && PersistentPty.available
+          ? yield* daemon.at(location, { waitForRecovery: false })
+          : undefined
+      const awaitRecovery = daemonRuns?.awaitRecovery ?? Effect.void
 
       // Sweep expired remote output files on spawn, at most hourly per target directory.
       const sweptRemoteDirs = new Map<string, number>()
@@ -804,8 +812,13 @@ const layer = () =>
       > {
         const local = spawned.runs.get(id)
         if (local) return { run: local, pool: spawned.runs }
-        const hosted = daemonRuns?.get(id)
-        if (hosted && daemonRuns) return { run: hosted, pool: daemonRuns }
+        if (daemonRuns) {
+          const known = daemonRuns.get(id)
+          if (known) return { run: known, pool: daemonRuns }
+          yield* awaitRecovery
+          const recovered = daemonRuns.get(id)
+          if (recovered) return { run: recovered, pool: daemonRuns }
+        }
         return yield* new NotFoundError({ id })
       })
 
@@ -1059,9 +1072,10 @@ const layer = () =>
             [...spawned.runs.list(), ...(daemonRuns?.list() ?? [])]
               .filter((run) => run.info.status === "running")
               .map((run) => run.info),
-          ),
+          ).pipe((list) => awaitRecovery.pipe(Effect.andThen(list))),
         ),
         get,
+        awaitRecovery,
         pendingRecovery: daemonRuns?.pendingRecovery,
         wait,
         result,
@@ -1082,7 +1096,7 @@ const layer = () =>
                     run.toolCall.assistantMessageID === call.assistantMessageID &&
                     run.toolCall.callID === call.callID,
                 )?.info,
-          ),
+          ).pipe((lookup) => awaitRecovery.pipe(Effect.andThen(lookup))),
         ),
         output,
         remove: Effect.fn("Shell.remove")((id: Shell.ID) => withRun(id, (_run, pool) => pool.remove(id))),

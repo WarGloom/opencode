@@ -915,6 +915,7 @@ export const layer = (options?: Options) =>
             notificationID: background.notificationID,
           })
         })
+        yield* shell.awaitRecovery ?? Effect.void
         const pending = shell.pendingRecovery?.()
         if (pending) {
           reattached.add(id)
@@ -970,6 +971,7 @@ export const layer = (options?: Options) =>
           }),
           { discard: true },
         )
+        yield* shell.awaitRecovery ?? Effect.void
         const pending = shell.pendingRecovery?.()
         if (pending) return yield* shell.watch(pending.pipe(Effect.andThen(settle(true))))
         yield* settle(false)

@@ -828,7 +828,9 @@ export const Plugin = {
         Effect.catchTag("Shell.NotFoundError", () =>
           Effect.fail(
             new ToolFailure({
-              message: `Shell command ${id} is no longer available. It may have been lost with the process daemon that ran it.`,
+              message: shell.pendingRecovery?.()
+                ? `Shell command ${id} is not available yet. The server is still waiting for the process daemon's inventory.`
+                : `Shell command ${id} is no longer available. It may have been lost with the process daemon that ran it.`,
             }),
           ),
         ),
