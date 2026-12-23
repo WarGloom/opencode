@@ -1,7 +1,8 @@
 export * as SubagentAdmissionStore from "./subagent-admission-store.js"
 
+import { and, eq, gte, inArray, lt, sql } from "drizzle-orm"
 import { Context, Deferred, Effect, Exit, Layer, Schema, SynchronizedRef } from "effect"
-import type { Receipt } from "@opencode/plugin/subagent"
+import type { Receipt, ReconcileInput } from "@opencode/plugin/subagent"
 import { isDeepStrictEqual } from "node:util"
 import { Node } from "@opencode/util/effect/app-node"
 import { Agent } from "@opencode/schema/agent"
@@ -10,7 +11,10 @@ import { Permission } from "@opencode/schema/permission"
 import { PromptInput } from "@opencode/schema/prompt-input"
 import { Location } from "@opencode/schema/location"
 import { Skill } from "@opencode/schema/skill"
-import { KV } from "../kv.js"
+import { KV, prefixEnd } from "../kv.js"
+import { KVTable, NativeAdmissionKV } from "../kv/sql.js"
+import { Database } from "../database/database.js"
+import { SessionChildPreparationTable } from "./sql.js"
 import { SessionSchema } from "./schema.js"
 import { SessionMessage } from "./message.js"
 import { Name as CompletionGroupName } from "./subagent-completion-group.js"
@@ -83,12 +87,17 @@ export class Conflict extends Schema.TaggedError<Conflict>()("SubagentAdmission.
   reason: Schema.String,
 }) {}
 
-const prefix = "native-subagent:"
+const prefix = NativeAdmissionKV.prefix
+const pluginPrefix = (pluginID: string) => `${prefix}${encodeURIComponent(pluginID)}:`
+
+const resumable = ["accepted", "running"] as const
+const unfinished = ["authorizing", "prepared", ...resumable] as const
 export const key = (pluginID: string, admissionID: string) =>
-  `${prefix}${encodeURIComponent(pluginID)}:${encodeURIComponent(admissionID)}`
+  `${pluginPrefix(pluginID)}${encodeURIComponent(admissionID)}`
 
 export const make = Effect.gen(function* () {
   const kv = yield* KV.Service
+  const database = yield* Database.Service
   const lock = yield* SynchronizedRef.make(undefined)
   const preparing = new Map<
     string,
@@ -99,17 +108,6 @@ export const make = Effect.gen(function* () {
       readonly cancelled: Deferred.Deferred<Receipt>
     }
   >()
-  // The generation of every admission seen so far, by child session and admission key. Every write goes through `put`,
-  // so one full listing makes the index complete for the life of the process.
-  const children = new Map<string, Map<string, string | undefined>>()
-  let indexed = false
-  const index = (entry: Entry) => {
-    const admissionKey = key(entry.pluginID, entry.admissionID)
-    const generations = children.get(entry.childSessionID) ?? new Map<string, string | undefined>()
-    children.set(entry.childSessionID, generations)
-    // An admission never loses its generation, so a listing that read an older row must not clear it.
-    generations.set(admissionKey, entry.generation ?? generations.get(admissionKey))
-  }
   const read = Effect.fn(function* (admissionKey: string) {
     const value = yield* kv.get(admissionKey)
     if (value === undefined) return undefined
@@ -120,37 +118,91 @@ export const make = Effect.gen(function* () {
     Schema.decodeUnknownEffect(Schema.fromJsonString(Entry))(JSON.stringify(entry)).pipe(
       Effect.flatMap(Schema.encodeEffect(Entry)),
       Effect.flatMap((value) => Schema.decodeUnknownEffect(Schema.Json)(value)),
-      Effect.tap(() => Effect.sync(() => index(entry))),
       Effect.flatMap((value) => kv.set(key(entry.pluginID, entry.admissionID), value)),
       Effect.orDie,
     )
-  const list = Effect.fn(function* (pluginID?: string) {
-    const entries: Entry[] = []
-    let after: string | undefined
-    do {
-      const page = yield* kv.scan({
-        prefix: pluginID === undefined ? prefix : `${prefix}${encodeURIComponent(pluginID)}:`,
-        after,
-      })
-      for (const value of page.entries) {
-        const entry = yield* Schema.decodeUnknownEffect(Entry)(value.value).pipe(Effect.orDie)
-        index(entry)
-        entries.push(entry)
-      }
-      after = page.next
-    } while (after !== undefined)
-    if (pluginID === undefined) indexed = true
-    return entries
+  const readKeys = (keys: readonly string[]) =>
+    Effect.forEach(keys, read).pipe(Effect.map((entries) => entries.filter((entry) => entry !== undefined)))
+
+  const list = Effect.fn(function* (pluginID: string, input?: ReconcileInput) {
+    const lower = pluginPrefix(pluginID)
+    const upper = prefixEnd(lower)
+    const parent = input?.parentSessionID
+    if (parent === undefined && input?.scope !== "recovery") {
+      const entries: Entry[] = []
+      let after: string | undefined
+      do {
+        const page = yield* kv.scan({ prefix: lower, after })
+        for (const entry of page.entries) {
+          entries.push(yield* Schema.decodeUnknownEffect(Entry)(entry.value).pipe(Effect.orDie))
+        }
+        after = page.next
+      } while (after !== undefined)
+      return entries
+    }
+    const rows = yield* database.db
+      .select({ key: sql`${KVTable.key}`.mapWith(KVTable.key) })
+      .from(
+        parent === undefined
+          ? sql`${KVTable} indexed by kv_native_admission_status_idx`
+          : sql`${KVTable} indexed by kv_native_admission_parent_idx`,
+      )
+      .where(
+        and(
+          NativeAdmissionKV.predicate,
+          gte(KVTable.key, lower),
+          upper === undefined ? undefined : lt(KVTable.key, upper),
+          parent === undefined ? undefined : eq(NativeAdmissionKV.parent, parent),
+          input?.scope === "recovery" ? inArray(NativeAdmissionKV.status, unfinished) : undefined,
+        ),
+      )
+      .all()
+      .pipe(Effect.orDie)
+    if (input?.scope !== "recovery") return yield* readKeys(rows.map((row) => row.key).sort())
+
+    // A terminal admission can still own a prepared marker if the process died before resolving it.
+    const pending = yield* database.db
+      .select({ key: SessionChildPreparationTable.admission_id })
+      .from(SessionChildPreparationTable)
+      .where(
+        and(
+          sql`status = 'prepared'`,
+          gte(SessionChildPreparationTable.admission_id, lower),
+          upper === undefined ? undefined : lt(SessionChildPreparationTable.admission_id, upper),
+          parent === undefined ? undefined : eq(SessionChildPreparationTable.session_id, parent),
+        ),
+      )
+      .all()
+      .pipe(Effect.orDie)
+    return yield* readKeys([...new Set([...rows, ...pending].map((row) => row.key))].sort())
   })
+  const resumableChildren = database.db
+    .select({ id: NativeAdmissionKV.child.mapWith(SessionSchema.ID.make) })
+    .from(sql`${KVTable} indexed by kv_native_admission_status_idx`)
+    .where(and(NativeAdmissionKV.predicate, inArray(NativeAdmissionKV.status, resumable)))
+    .all()
+    .pipe(
+      Effect.orDie,
+      Effect.map((rows) => new Set(rows.map((row) => row.id))),
+    )
+
   /** The admissions of one child session in key order, or only those of one of its generations. */
   const forChild = Effect.fn(function* (childSessionID: string, generation?: string) {
-    if (!indexed) yield* list()
-    const keys = [...(children.get(childSessionID) ?? [])]
-      .filter((item) => generation === undefined || item[1] === generation)
-      .map((item) => item[0])
-      .sort()
-    return (yield* Effect.forEach(keys, read)).flatMap((entry) =>
-      entry === undefined || (generation !== undefined && entry.generation !== generation) ? [] : [entry],
+    const rows = yield* database.db
+      .select({ key: sql`${KVTable.key}`.mapWith(KVTable.key) })
+      .from(sql`${KVTable} indexed by kv_native_admission_child_idx`)
+      .where(
+        and(
+          NativeAdmissionKV.predicate,
+          eq(NativeAdmissionKV.child, childSessionID),
+          generation === undefined ? undefined : eq(NativeAdmissionKV.generation, generation),
+        ),
+      )
+      .all()
+      .pipe(Effect.orDie)
+    return (yield* readKeys(rows.map((row) => row.key).sort())).filter(
+      (entry) =>
+        entry.childSessionID === childSessionID && (generation === undefined || entry.generation === generation),
     )
   })
   return {
@@ -158,6 +210,7 @@ export const make = Effect.gen(function* () {
     put,
     list,
     forChild,
+    resumableChildren,
     authorize: <E, R>(
       entry: Entry,
       effect: Effect.Effect<Receipt, E, R>,
@@ -199,4 +252,8 @@ export class Service extends Context.Service<Service, Effect.Success<typeof make
   "@opencode/SubagentAdmissionStore",
 ) {}
 
-export const node = Node.makeGlobalNode({ service: Service, layer: Layer.effect(Service, make), deps: [KV.node] })
+export const node = Node.makeGlobalNode({
+  service: Service,
+  layer: Layer.effect(Service, make),
+  deps: [KV.node, Database.node],
+})

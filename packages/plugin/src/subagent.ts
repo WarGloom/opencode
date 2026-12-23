@@ -87,6 +87,12 @@ export interface AcceptSkillsInput {
 
 export type Target = { readonly admissionID: string } | { readonly run: RunRef }
 
+export interface ReconcileInput {
+  readonly parentSessionID?: Session.ID
+  /** Return unfinished admissions and any terminal admissions that still own an unresolved preparation. */
+  readonly scope?: "recovery"
+}
+
 export interface Receipt {
   readonly admissionID: string
   readonly parentSessionID: Session.ID

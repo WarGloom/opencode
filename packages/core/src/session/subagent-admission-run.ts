@@ -3,6 +3,7 @@ export * as SubagentAdmissionRun from "./subagent-admission-run.js"
 import type {
   AcceptSkillsInput,
   Receipt,
+  ReconcileInput,
   RunRef,
   StartInput,
   SteerInput,
@@ -40,7 +41,7 @@ export interface Interface {
   readonly cancel: (pluginID: string, input: Target) => Effect.Effect<Receipt, unknown>
   readonly reconcile: (
     pluginID: string,
-    input?: { readonly parentSessionID?: Session.ID },
+    input?: ReconcileInput,
   ) => Effect.Effect<readonly Receipt[], unknown>
 }
 
@@ -368,17 +369,10 @@ export const make = Effect.gen(function* () {
         }),
       ),
     // Reconciliation also resolves preparation markers left by a crash after start or cancellation.
-    reconcile: (pluginID: string, input?: { readonly parentSessionID?: Receipt["parentSessionID"] }) =>
+    reconcile: (pluginID: string, input?: ReconcileInput) =>
       admissions.serialized(
-        admissions.list(pluginID).pipe(
-          Effect.flatMap((entries) =>
-            Effect.forEach(
-              entries.filter(
-                (entry) => input?.parentSessionID === undefined || entry.parentSessionID === input.parentSessionID,
-              ),
-              refresh,
-            ),
-          ),
+        admissions.list(pluginID, input).pipe(
+          Effect.flatMap((entries) => Effect.forEach(entries, refresh)),
           Effect.tap((entries) =>
             Effect.forEach(
               entries,
