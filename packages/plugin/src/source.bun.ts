@@ -2,12 +2,18 @@ import { createRequire } from "node:module"
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { Hash } from "@opencode/util/hash"
 import { Host } from "./host.js"
 import { provides } from "./runtime.js"
 import { localSource } from "./source.js"
 import { missingPackageTarget } from "./source.package.js"
 
 let generation = Date.now()
+const scanLimit = 256
+const scans = new Map<
+  string,
+  { readonly digest: string; readonly imports: ReturnType<Bun.Transpiler["scan"]>["imports"] }
+>()
 
 export async function prepareSource(entrypoint: string, track: (file: string, directory?: boolean) => void) {
   const root = fileURLToPath(entrypoint)
@@ -26,11 +32,31 @@ export async function prepareSource(entrypoint: string, track: (file: string, di
     // package resolution, import attributes, and error reporting.
     const imports = (() => {
       try {
-        return new Bun.Transpiler({
-          loader: file.endsWith("tsx") ? "tsx" : file.endsWith("jsx") ? "jsx" : /\.[cm]?ts$/.test(file) ? "ts" : "js",
-          target: "bun",
-        }).scan(readFileSync(file, "utf8")).imports
+        const source = readFileSync(file)
+        const digest = Hash.sha256(source)
+        const cached = scans.get(file)
+        scans.delete(file)
+        const imports =
+          cached?.digest === digest
+            ? cached.imports
+            : new Bun.Transpiler({
+                loader: file.endsWith("tsx")
+                  ? "tsx"
+                  : file.endsWith("jsx")
+                    ? "jsx"
+                    : /\.[cm]?ts$/.test(file)
+                      ? "ts"
+                      : "js",
+                target: "bun",
+              }).scan(source.toString("utf8")).imports
+        scans.set(file, { digest, imports })
+        if (scans.size > scanLimit) {
+          const oldest = scans.keys().next()
+          if (!oldest.done) scans.delete(oldest.value)
+        }
+        return imports
       } catch {
+        scans.delete(file)
         return []
       }
     })()
