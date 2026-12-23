@@ -258,11 +258,11 @@ describe("CodeModeSnapshotFile", () => {
     ),
   )
 
-  it.live("keeps an unkept snapshot written within the grace window", () =>
+  it.live("keeps a snapshot within the grace window without reading its references", () =>
     withStore((store, root) =>
       Effect.gen(function* () {
         yield* store.write("run_fresh", header("run_fresh"), Uint8Array.of(1))
-        yield* store.sweep({ keep: Effect.succeed(new Set()) })
+        yield* store.sweep({ keep: Effect.die("keep must not run for a recent snapshot") })
         expect(yield* exists(snapshot(root, "run_fresh"))).toBe(true)
       }),
     ),
