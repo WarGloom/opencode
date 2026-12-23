@@ -89,6 +89,8 @@ import type {
   SessionViewOutput,
   ExperimentalSessionStatsInput,
   ExperimentalSessionStatsOutput,
+  ExperimentalSessionSearchInput,
+  ExperimentalSessionSearchOutput,
   ExperimentalSessionImportInput,
   ExperimentalSessionImportOutput,
   ExperimentalSessionExportInput,
@@ -1175,6 +1177,26 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ).then((value) => value.data),
+        search: (input?: ExperimentalSessionSearchInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalSessionSearchOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/search`,
+              query: {
+                limit: input?.["limit"],
+                parentID: input?.["parentID"],
+                archived: input?.["archived"],
+                directory: input?.["directory"],
+                project: input?.["project"],
+                subpath: input?.["subpath"],
+                query: input?.["query"],
+              },
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
         import: (input: ExperimentalSessionImportInput, requestOptions?: RequestOptions) =>
           request<{ readonly data: ExperimentalSessionImportOutput }>(
             {

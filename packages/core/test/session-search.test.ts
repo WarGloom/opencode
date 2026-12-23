@@ -397,6 +397,109 @@ describe("SessionSearch", () => {
     }),
   )
 
+  it.effect("finds sessions by message text within the session list's scope, newest session first", () =>
+    Effect.gen(function* () {
+      const { db, search, addSession, addMessages, buildIndex } = yield* setup
+      yield* addSession({ id: "old", title: "Old", updated: NOW - DAY })
+      yield* addSession({ id: "new", title: "New", updated: NOW })
+      yield* addSession({ id: "child", parentID: "new", updated: NOW + DAY })
+      yield* addSession({ id: "archived", updated: NOW + DAY })
+      yield* addSession({ id: "elsewhere", directory: "/other", updated: NOW + DAY })
+      yield* addSession({ id: "title", title: "walrus migration", updated: NOW + DAY })
+      yield* addMessages("old", [
+        user("a1", "the walrus migration"),
+        assistant("a2", [textPart("walrus migrated twice")]),
+      ])
+      yield* addMessages("new", [
+        user("b1", "only a walrus"),
+        user("b2", `${"support ".repeat(40)}port walrus migration`),
+      ])
+      yield* addMessages("child", [user("c1", "walrus migration")])
+      yield* addMessages("archived", [user("d1", "walrus migration")])
+      yield* addMessages("elsewhere", [user("e1", "walrus migration")])
+      yield* db
+        .update(SessionTable)
+        .set({ time_archived: NOW })
+        .where(eq(SessionTable.id, ses("archived")))
+        .run()
+        .pipe(Effect.orDie)
+      yield* buildIndex
+      const scope = { directory: AbsolutePath.make("/project"), parentID: null, archived: false } as const
+
+      const found = yield* search.messages({ ...scope, query: "walrus migr" })
+      expect(found.status).toBe("ready")
+      expect(found.data.map((item) => [item.session.id, item.messageID])).toEqual([
+        [ses("new"), msg("b2")],
+        [ses("old"), msg("a2")],
+      ])
+      expect((yield* search.messages({ query: "walrus migr" })).data).toHaveLength(5)
+      expect((yield* search.messages({ ...scope, query: "port" })).data[0]?.snippet).toMatch(/^….{0,24}port walrus/)
+      expect(yield* search.messages(scope)).toEqual({ status: "ready", data: [] })
+    }),
+  )
+
+  it.effect("reads any typed message query as FTS syntax or plain words", () =>
+    Effect.gen(function* () {
+      const { search, addSession, addMessages, buildIndex } = yield* setup
+      yield* addSession({ id: "ru" })
+      yield* addSession({ id: "en" })
+      yield* addMessages("ru", [user("r1", "Проверка поиска по сообщениям")])
+      yield* addMessages("en", [user("e1", 'say "hello world" to session-list.tsx: foo(bar)')])
+      yield* buildIndex
+      const find = (query: string) =>
+        search
+          .messages({ query })
+          .pipe(Effect.map((found) => [found.status, ...found.data.map((item) => item.session.id)]))
+
+      expect(yield* find("ПРОВЕРКА пои")).toEqual(["ready", ses("ru")])
+      expect(yield* find('"hello world"')).toEqual(["ready", ses("en")])
+      expect(yield* find("hello NOT world")).toEqual(["ready"])
+      expect(yield* find("проверка OR hello")).toHaveLength(3)
+      for (const query of ['"hello wor', 'hello" AND', "session-list.tsx:", "foo(bar)", 'hello "', "hello AND world*"])
+        expect(yield* find(query)).toEqual(["ready", ses("en")])
+      for (const query of [
+        "'",
+        '"',
+        "*",
+        "NOT",
+        "AND OR",
+        "NEAR(",
+        "title:x",
+        "^",
+        "-",
+        "{a b}:",
+        'поиск"* NOT (',
+        "%_\\",
+      ])
+        expect((yield* find(query))[0]).toBe("ready")
+    }),
+  )
+
+  it.effect("reports an index that is missing, being built or failed", () =>
+    Effect.gen(function* () {
+      const { db, search, addSession, addMessages } = yield* setup
+      yield* addSession({ id: "a", title: "Alpha" })
+      yield* addMessages("a", [user("a1", "first walrus"), user("a2", "second walrus")])
+      expect(yield* search.messages({ query: "walrus" })).toEqual({ status: "building", data: [] })
+
+      yield* SessionSearchIndex.ensure(db)
+      while (
+        (yield* SessionSearchIndex.state(db).pipe(Effect.map((state) => state && "phase" in state && state.phase))) ===
+        "titles"
+      )
+        yield* SessionSearchIndex.buildChunk(db, { limit: 1 })
+      yield* SessionSearchIndex.buildChunk(db, { limit: 1 })
+      expect(yield* search.messages({ query: "walrus" })).toMatchObject({
+        status: "building",
+        progress: { processed: 2, total: 3 },
+        data: [{ messageID: msg("a2") }],
+      })
+
+      yield* SessionSearchIndex.fail(db, "disk full")
+      expect(yield* search.messages({ query: "walrus" })).toEqual({ status: "failed", data: [] })
+    }),
+  )
+
   it.effect("limits results to one project unless sessionID or directory is set", () =>
     Effect.gen(function* () {
       const { db, search, addSession, buildIndex } = yield* setup

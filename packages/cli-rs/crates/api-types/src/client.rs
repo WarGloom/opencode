@@ -560,6 +560,33 @@ pub fn experimental_session_stats(input: &ExperimentalSessionStatsInput) -> Call
     call
 }
 
+/// `GET /api/experimental/session/search` (`search`)
+pub fn experimental_session_search(input: &ExperimentalSessionSearchInput) -> Call<ExperimentalSessionSearchOutput> {
+    let mut call = Call::new("GET", "/api/experimental/session/search".to_owned(), Reply::Json, 200, &[400, 401]);
+    if let Some(value) = &input.limit {
+        call.query("limit", value);
+    }
+    if let Some(value) = &input.parent_id {
+        call.query("parentID", value);
+    }
+    if let Some(value) = &input.archived {
+        call.query("archived", value);
+    }
+    if let Some(value) = &input.directory {
+        call.query("directory", value);
+    }
+    if let Some(value) = &input.project {
+        call.query("project", value);
+    }
+    if let Some(value) = &input.subpath {
+        call.query("subpath", value);
+    }
+    if let Some(value) = &input.query {
+        call.query("query", value);
+    }
+    call
+}
+
 /// `POST /api/experimental/session/import` (`import`)
 pub fn experimental_session_import(input: &ExperimentalSessionImportInput) -> Call<ExperimentalSessionImportOutput> {
     let mut call =
@@ -2893,6 +2920,18 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 project: field(input, "project")?,
                 timezone: field(input, "timezone")?,
                 tools: field(input, "tools")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.search" => Some((|| {
+            Ok(experimental_session_search(&ExperimentalSessionSearchInput {
+                limit: field(input, "limit")?,
+                parent_id: field(input, "parentID")?,
+                archived: field(input, "archived")?,
+                directory: field(input, "directory")?,
+                project: field(input, "project")?,
+                subpath: field(input, "subpath")?,
+                query: field(input, "query")?,
             })
             .cast())
         })()),

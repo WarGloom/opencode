@@ -513,8 +513,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       const centerOffset = Math.floor(scroll.height / 2)
       scroll.scrollBy(y - centerOffset)
     } else {
-      if (y >= scroll.height) {
-        scroll.scrollBy(y - scroll.height + 1)
+      // A row with details is taller than one line.
+      if (y + target.height > scroll.height) {
+        scroll.scrollBy(y + target.height - scroll.height)
       }
       if (y < 0) {
         scroll.scrollBy(y)

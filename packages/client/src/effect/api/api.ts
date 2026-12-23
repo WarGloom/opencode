@@ -576,6 +576,28 @@ export type ExperimentalSessionStatsOperation<E = never> = (
   input?: ExperimentalSessionStatsInput,
 ) => Effect.Effect<ExperimentalSessionStatsOutput, E>
 
+export type ExperimentalSessionSearchInput = {
+  readonly limit?: number | undefined
+  readonly parentID?: Session.ID | null | undefined
+  readonly archived?: boolean | undefined
+  readonly directory?: AbsolutePath | undefined
+  readonly project?: Project.ID | undefined
+  readonly subpath?: RelativePath | undefined
+  readonly query?: string | undefined
+}
+export type ExperimentalSessionSearchOutput = {
+  readonly status: "ready" | "building" | "off" | "failed" | "timeout"
+  readonly progress?: { readonly processed: number; readonly total: number } | undefined
+  readonly data: ReadonlyArray<{
+    readonly session: Session.Info
+    readonly messageID: SessionMessage.ID
+    readonly snippet: string
+  }>
+}
+export type ExperimentalSessionSearchOperation<E = never> = (
+  input?: ExperimentalSessionSearchInput,
+) => Effect.Effect<ExperimentalSessionSearchOutput, E>
+
 export type ExperimentalSessionImportInput = {
   readonly info: Session.Info
   readonly messages: ReadonlyArray<SessionMessage.Info>
@@ -1591,6 +1613,7 @@ export type ExperimentalSessionLogOperation<E = never> = (
 
 export interface ExperimentalSessionApi<E = never> {
   readonly stats: ExperimentalSessionStatsOperation<E>
+  readonly search: ExperimentalSessionSearchOperation<E>
   readonly import: ExperimentalSessionImportOperation<E>
   readonly export: ExperimentalSessionExportOperation<E>
   readonly skill: ExperimentalSessionSkillOperation<E>

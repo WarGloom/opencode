@@ -7,6 +7,7 @@ import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Global } from "@opencode/util/global"
 import { SessionContextUsage } from "@opencode/core/session/context-usage"
+import { SessionSearch } from "@opencode/core/session/search"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
 import { SessionTransfer } from "@opencode/core/session/transfer"
@@ -57,13 +58,16 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
     const assets = yield* SessionAsset.Service
+    const search = yield* SessionSearch.Service
     const global = yield* Global.Service
     const locations = yield* LocationServiceMap.Service
-    // The route has no Location of its own, so the flag is read from the server's base configuration, as machines' is.
-    const assetsEnabled = Flag.enabled("session_asset").pipe(
-      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))),
-      Effect.orElseSucceed(() => false),
-    )
+    // These routes have no Location of their own, so flags are read from the server's base configuration, as machines'
+    // is.
+    const flagEnabled = (key: Flag.Key) =>
+      Flag.enabled(key).pipe(
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))),
+        Effect.orElseSucceed(() => false),
+      )
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     const withLiveLocation = <A, R>(
@@ -140,6 +144,13 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.mapError(() => new InvalidRequestError({ message: "Stats range must end after it starts" })),
             ),
           }
+        }),
+      )
+      .handle(
+        "session.search",
+        Effect.fn(function* (ctx) {
+          if (!(yield* flagEnabled("sqlite_fts"))) return { status: "off" as const, data: [] }
+          return yield* search.messages(ctx.query)
         }),
       )
       .handle(
@@ -642,7 +653,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         "session.asset",
         Effect.fnUntraced(function* (ctx) {
           // Off, nothing is indexed: the indexer only follows sessions this route listed.
-          if (!(yield* assetsEnabled))
+          if (!(yield* flagEnabled("session_asset")))
             return yield* new ServiceUnavailableError({
               message: "Session assets are off. Turn on the session_asset flag.",
               service: "session_asset",

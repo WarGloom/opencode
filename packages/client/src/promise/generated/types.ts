@@ -3452,6 +3452,12 @@ export type SessionsResponse = {
   cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
 }
 
+export type SessionSearchResponse = {
+  status: "ready" | "building" | "off" | "failed" | "timeout"
+  progress?: { processed: number; total: number } | null
+  data: Array<{ session: SessionInfo; messageID: SessionMessageID; snippet: string }>
+}
+
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
 
 export type SessionMessageAssistant = {
@@ -4663,6 +4669,18 @@ export type ExperimentalSessionStatsInput = {
 }
 
 export type ExperimentalSessionStatsOutput = { data: SessionStatsInfo }["data"]
+
+export type ExperimentalSessionSearchInput = {
+  readonly limit?: number | undefined
+  readonly parentID?: string | null | undefined
+  readonly archived?: boolean | undefined
+  readonly directory?: string | undefined
+  readonly project?: string | undefined
+  readonly subpath?: string | undefined
+  readonly query?: string | undefined
+}
+
+export type ExperimentalSessionSearchOutput = SessionSearchResponse
 
 export type ExperimentalSessionImportInput = {
   readonly info: {

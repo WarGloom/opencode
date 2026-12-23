@@ -67,6 +67,7 @@ impl Client {
     endpoint!(" `PUT /api/session/:sessionID/environment` (`environment`)", session_environment, session_environment_call, empty, (), input: SessionEnvironmentInput);
     endpoint!(" `POST /api/session/:sessionID/view` (`view`)", session_view, session_view_call, empty, (), input: SessionViewInput);
     endpoint!(" `GET /api/experimental/session/stats` (`stats`)", experimental_session_stats, experimental_session_stats_call, data, ExperimentalSessionStatsOutput, input: ExperimentalSessionStatsInput);
+    endpoint!(" `GET /api/experimental/session/search` (`search`)", experimental_session_search, experimental_session_search_call, json, ExperimentalSessionSearchOutput, input: ExperimentalSessionSearchInput);
     endpoint!(" `POST /api/experimental/session/import` (`import`)", experimental_session_import, experimental_session_import_call, data, ExperimentalSessionImportOutput, input: ExperimentalSessionImportInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/export` (`export`)", experimental_session_export, experimental_session_export_call, data, ExperimentalSessionExportOutput, input: ExperimentalSessionExportInput);
     endpoint!(" `POST /api/experimental/session/:sessionID/skill` (`skill`)", experimental_session_skill, experimental_session_skill_call, json, ExperimentalSessionSkillOutput, input: ExperimentalSessionSkillInput);

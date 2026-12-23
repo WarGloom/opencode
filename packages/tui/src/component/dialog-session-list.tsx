@@ -1,10 +1,10 @@
-import { createMemo, createResource, createSignal, onMount, Show, type JSX } from "solid-js"
+import { createMemo, createResource, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js"
 import path from "path"
-import type { SessionInfo } from "@opencode/client"
+import type { ExperimentalSessionSearchOutput, SessionInfo } from "@opencode/client"
 import { Project } from "@opencode/schema/project"
 import { TextAttributes, type RGBA } from "@opentui/core"
-import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../ui/dialog"
+import { DialogSelect, dialogSelectContentWidth } from "../ui/dialog-select"
 import { useRoute } from "../context/route"
 import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
@@ -24,6 +24,9 @@ import { parseSessionID } from "@opencode/util/session-mention"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { projectName } from "../util/project"
 import { useLocation } from "../context/location"
+import { useTerminalDimensions } from "../util/terminal-dimensions"
+
+type SearchMode = "titles" | "messages"
 
 export function DialogSessionList() {
   const dialog = useDialog()
@@ -45,6 +48,11 @@ export function DialogSessionList() {
     initial: { allProjects: config.tabs?.scope !== "cwd" },
   })
   const allProjects = () => prefs.allProjects
+  const [mode, setMode] = createSignal<SearchMode>("titles")
+  const dimensions = useTerminalDimensions()
+  // Aborting a message search also stops it on the server, so each dialog runs one at a time.
+  let messageSearch: AbortController | undefined
+  onCleanup(() => messageSearch?.abort())
   const pickerLocation = () =>
     (route.data.type === "session" ? data.session.get(route.data.sessionID)?.location : undefined) ??
     activeLocation.ref ??
@@ -53,31 +61,43 @@ export function DialogSessionList() {
   const [searchResults, { mutate: setSearchResults }] = createResource(
     () => ({
       query: search().trim(),
+      mode: mode(),
       allProjects: allProjects(),
       location: pickerLocation(),
     }),
-    async ({ query, allProjects, location }) => {
+    async ({ query, mode, allProjects, location }) => {
+      messageSearch?.abort()
+      const controller = new AbortController()
+      messageSearch = controller
       try {
         if (!data.location.info(location)) await data.location.sync(location)
         const current = data.location.info(location)
         if (!current) throw new Error("Location unavailable")
+        const scope = {
+          ...(allProjects
+            ? {}
+            : current.project.id === Project.ID.global
+              ? { directory: current.directory }
+              : {
+                  project: current.project.id,
+                  subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
+                }),
+          limit: 50,
+          parentID: null,
+          archived: false,
+        }
+        const found =
+          mode === "messages"
+            ? await client.api.experimental.session.search(
+                { ...scope, ...(query ? { query } : {}) },
+                { signal: controller.signal },
+              )
+            : undefined
+        if (found && (query || found.status === "off" || found.status === "failed"))
+          return { query, mode, allProjects, sessions: found.data.map((item) => item.session), found, error: undefined }
         const exactID = parseSessionID(query)
         const [listed, exact] = await Promise.all([
-          client.api.session.list({
-            ...(allProjects
-              ? {}
-              : current.project.id === Project.ID.global
-                ? { directory: current.directory }
-                : {
-                    project: current.project.id,
-                    subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
-                  }),
-            ...(query ? { search: query } : {}),
-            limit: 50,
-            order: "desc",
-            parentID: null,
-            archived: false,
-          }),
+          client.api.session.list({ ...scope, ...(query ? { search: query } : {}), order: "desc" }),
           exactID
             ? client.api.session
                 .get({ sessionID: exactID })
@@ -86,11 +106,11 @@ export function DialogSessionList() {
             : Promise.resolve(undefined),
         ])
         const sessions = exact ? [exact, ...listed.data.filter((session) => session.id !== exact.id)] : listed.data
-        return { query, allProjects, sessions, error: undefined }
+        return { query, mode, allProjects, sessions, found, error: undefined }
       } catch (error) {
         // A transient transport failure must degrade search, not crash the TUI
         // through the root ErrorBoundary when the errored resource is read.
-        return { query, allProjects, sessions: [] as SessionInfo[], error }
+        return { query, mode, allProjects, sessions: [] as SessionInfo[], found: undefined, error }
       }
     },
   )
@@ -116,20 +136,39 @@ export function DialogSessionList() {
     if (!query) return sessions
     return sessions.filter((session) => !session.parentID && matches(session, query))
   })
+  const messageResult = createMemo(() => {
+    const result = searchResults.latest
+    return mode() === "messages" && result?.mode === "messages" ? result : undefined
+  })
+  const snippets = createMemo(
+    () => new Map(messageResult()?.found?.data.map((item) => [item.session.id, item.snippet] as const)),
+  )
   const sessions = createMemo(() => {
     const query = filter().trim()
+    // Only the server can match message text, so until it answers the previous results stay.
+    if (mode() === "messages") return messageResult()?.sessions ?? []
     const local = localSessions()
     if (query !== search().trim()) return searchResults.latest?.sessions ?? local
     if (searchResults.loading) return searchResults.latest?.sessions ?? []
     const result = searchResults()
-    if (result?.query !== query || result.allProjects !== allProjects() || result.error) return local
+    if (result?.query !== query || result.mode !== mode() || result.allProjects !== allProjects() || result.error)
+      return local
     return result.sessions
   })
   const searchState = createMemo(() => {
     const query = filter().trim()
+    const messages = mode() === "messages"
     if (query !== search().trim() || searchResults.loading)
-      return { message: query ? "Searching sessions…" : "Loading sessions…", error: false }
+      return {
+        message: query ? (messages ? "Searching messages…" : "Searching sessions…") : "Loading sessions…",
+        error: false,
+      }
     const result = searchResults()
+    if (messages && result?.found) {
+      const notice = searchNotice(result.found)
+      if (notice) return notice
+      if (query) return { message: "No messages found", error: false }
+    }
     if (result?.query === query && result.error)
       return {
         message: query ? "Could not search sessions. Change the search to try again." : "Could not load sessions.",
@@ -164,7 +203,7 @@ export function DialogSessionList() {
         .filter((session) => !session.parentID || session.id === exactID)
         .map((session) => [session.id, session]),
     )
-    if (sessionTabs.enabled()) return result
+    if (sessionTabs.enabled() || mode() === "messages") return result
 
     // Pins are global, even when the current directory or page excludes them.
     const search = query.toLowerCase()
@@ -195,6 +234,7 @@ export function DialogSessionList() {
           : undefined
       const slot = sessionTabs.enabled() ? undefined : slotByID.get(session.id)
       const deleting = toDelete() === session.id
+      const snippet = snippets().get(session.id)
       const attention = sessionTabs.status(session.id).attention
       return {
         title: deleting
@@ -203,6 +243,15 @@ export function DialogSessionList() {
         value: session.id,
         category,
         footer,
+        // Cut at the end, because the match is near the start.
+        details: snippet
+          ? [
+              Locale.truncateWidth(
+                snippet,
+                dialogSelectContentWidth(Math.min(dialogWidth("large"), dimensions().width)),
+              ),
+            ]
+          : undefined,
         bg: deleting ? theme.background.action.destructive.focused : undefined,
         fg: deleting ? theme.text.action.destructive.focused : undefined,
         gutter: sessionStatusGutter(
@@ -216,11 +265,19 @@ export function DialogSessionList() {
       }
     }
 
+    // Message results fill the list under one line that says when they are outdated or incomplete.
+    const found = messageResult()?.found
+    const searching = mode() === "messages" && (filter().trim() !== search().trim() || searchResults.loading)
+    const notice = searching
+      ? searchState().message
+      : found?.status === "building"
+        ? searchNotice(found)?.message
+        : undefined
     const remaining = Array.from(sessionMap().values())
       .filter((session) => !pinnedSet.has(session.id))
       .map((session) => {
         const date = new Date(session.time.updated).toDateString()
-        return option(session, date === today ? "Today" : date)
+        return option(session, notice ?? (date === today ? "Today" : date))
       })
 
     return [...pinned.map((session) => option(session, "Pinned")), ...remaining]
@@ -242,8 +299,10 @@ export function DialogSessionList() {
         </box>
       }
       searchInTitle
+      placeholder={mode() === "messages" ? "Search messages" : undefined}
       titlePlaceholder={
-        !allProjects() && currentProjectName() ? `Search sessions in ${currentProjectName()}` : "Search sessions"
+        (mode() === "messages" ? "Search messages" : "Search sessions") +
+        (!allProjects() && currentProjectName() ? ` in ${currentProjectName()}` : "")
       }
       options={options()}
       skipFilter={true}
@@ -255,6 +314,15 @@ export function DialogSessionList() {
         setSearch(query)
       }}
       bindings={[
+        {
+          bind: "tab",
+          title: mode() === "messages" ? "Search session titles" : "Search message text",
+          group: "Dialog",
+          run: () => {
+            setToDelete(undefined)
+            setMode((mode) => (mode === "messages" ? "titles" : "messages"))
+          },
+        },
         {
           bind: "ctrl+a",
           title: allProjects() ? "Show current directory sessions" : "Show all project sessions",
@@ -333,10 +401,30 @@ export function DialogSessionList() {
       ]}
       footerHints={[
         ...(newDesigns() ? [] : quickSwitchFooterHints()),
+        { title: mode() === "messages" ? "titles" : "messages", label: "tab", side: "right" },
         { title: allProjects() ? "current directory" : "all projects", label: "ctrl+a", side: "right" },
       ]}
     />
   )
+}
+
+/** What the list says instead of, or above, message search results. */
+function searchNotice(found: ExperimentalSessionSearchOutput) {
+  if (found.status === "off")
+    return {
+      message: 'Message search is off. To turn it on, set "experimental": { "sqlite_fts": true } in opencode.json.',
+      error: false,
+    }
+  if (found.status === "building") {
+    const progress = found.progress?.total
+      ? ` (${Math.min(99, Math.floor((found.progress.processed / found.progress.total) * 100))}%)`
+      : ""
+    return { message: `Message index is still being built${progress}. Older messages may be missing.`, error: false }
+  }
+  if (found.status === "failed")
+    return { message: "The message index could not be built. Restart OpenCode to try again.", error: true }
+  if (found.status === "timeout")
+    return { message: "The search was stopped after 10 seconds. Try a longer or less common word.", error: true }
 }
 
 function matches(session: SessionInfo, query: string) {
