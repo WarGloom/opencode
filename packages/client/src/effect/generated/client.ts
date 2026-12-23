@@ -95,6 +95,8 @@ import type {
   SessionViewOutput,
   ExperimentalSessionStatsInput,
   ExperimentalSessionStatsOutput,
+  ExperimentalSessionSearchInput,
+  ExperimentalSessionSearchOutput,
   ExperimentalSessionImportInput,
   ExperimentalSessionImportOutput,
   ExperimentalSessionExportInput,
@@ -909,6 +911,22 @@ const EndpointExperimentalSessionStats =
       ),
     )
 
+const EndpointExperimentalSessionSearch =
+  (raw: RawClient["server.session"]) => (input?: ExperimentalSessionSearchInput) =>
+    preserveEffect<ExperimentalSessionSearchOutput>()(
+      raw["session.search"]({
+        query: {
+          limit: input?.["limit"],
+          parentID: input?.["parentID"],
+          archived: input?.["archived"],
+          directory: input?.["directory"],
+          project: input?.["project"],
+          subpath: input?.["subpath"],
+          query: input?.["query"],
+        },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const EndpointExperimentalSessionImport =
   (raw: RawClient["server.session"]) => (input: ExperimentalSessionImportInput) =>
     preserveEffect<ExperimentalSessionImportOutput>()(
@@ -1070,6 +1088,7 @@ const EndpointExperimentalSessionLog = (raw: RawClient["server.session"]) => (in
 
 const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   stats: EndpointExperimentalSessionStats(raw),
+  search: EndpointExperimentalSessionSearch(raw),
   import: EndpointExperimentalSessionImport(raw),
   export: EndpointExperimentalSessionExport(raw),
   side: {

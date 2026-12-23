@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
 import path from "path"
-import { TextareaRenderable } from "@opentui/core"
+import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { onMount } from "solid-js"
 import { DialogSessionList } from "../../../src/component/dialog-session-list"
@@ -13,7 +13,7 @@ import { Keymap } from "../../../src/context/keymap"
 import { LocalProvider, useLocal } from "../../../src/context/local"
 import { LocationProvider } from "../../../src/context/location"
 import { PermissionProvider } from "../../../src/context/permission"
-import { RouteProvider } from "../../../src/context/route"
+import { RouteProvider, useRoute } from "../../../src/context/route"
 import { TuiAppProvider } from "../../../src/context/runtime"
 import { SessionTabsProvider } from "../../../src/context/session-tabs"
 import { StorageProvider, useStorage } from "../../../src/context/storage"
@@ -61,12 +61,14 @@ async function renderSessionList(
   let storage!: ReturnType<typeof useStorage>
   let local!: ReturnType<typeof useLocal>
   let theme!: ReturnType<typeof useTheme>
+  let route!: ReturnType<typeof useRoute>
 
   function Probe() {
     const dialog = useDialog()
     storage = useStorage()
     local = useLocal()
     theme = useTheme()
+    route = useRoute()
     onMount(() => dialog.replace(() => <DialogSessionList />))
     return null
   }
@@ -129,6 +131,9 @@ async function renderSessionList(
     },
     get theme() {
       return theme
+    },
+    get route() {
+      return route.data
     },
     async [Symbol.asyncDispose]() {
       app.renderer.destroy()
@@ -240,4 +245,93 @@ test("a running current session keeps the current marker color on its spinner", 
   const selected = setup.theme.surface("dialog").text.formfield.selected.toInts()
   expect(spinner("session-B")).toEqual(selected)
   expect(spinner("session-A")).not.toEqual(selected)
+})
+
+const searchPath = "/api/experimental/session/search"
+
+test("tab switches between title search and message search, and enter opens a message result", async () => {
+  const requests: URLSearchParams[] = []
+  await using setup = await renderSessionList([session("ses_title", "walrus title", 2)], (url) => {
+    if (url.pathname !== searchPath) return
+    requests.push(url.searchParams)
+    return json({
+      status: "ready",
+      data: url.searchParams.get("query")
+        ? [{ session: session("ses_text", "Unrelated name", 1), messageID: "msg_1", snippet: "…about the walrus here" }]
+        : [],
+    })
+  })
+  await setup.app.waitFor(() => setup.app.renderer.currentFocusedRenderable instanceof InputRenderable)
+  await setup.app.mockInput.typeText("walrus")
+  await setup.app.waitForFrame((frame) => frame.includes("walrus title") && frame.includes("messages tab"))
+  expect(requests).toHaveLength(0)
+
+  setup.app.mockInput.pressTab()
+  const messages = await setup.app.waitForFrame((frame) => frame.includes("…about the walrus here"))
+  expect(messages).toContain("Unrelated name")
+  expect(messages).not.toContain("walrus title")
+  expect(messages).toContain("titles tab")
+  expect(Object.fromEntries(requests.at(-1)!)).toMatchObject({ query: "walrus", parentID: "null", archived: "false" })
+
+  setup.app.mockInput.pressTab()
+  await setup.app.waitForFrame((frame) => frame.includes("walrus title") && !frame.includes("about the walrus"))
+  setup.app.mockInput.pressTab()
+  await setup.app.waitForFrame((frame) => frame.includes("…about the walrus here"))
+  setup.app.mockInput.pressEnter()
+  await setup.app.waitFor(() => setup.route.type === "session")
+  expect(setup.route).toEqual({ type: "session", sessionID: "ses_text" })
+})
+
+test("a newer message search cancels the older one, whose late answer is ignored", async () => {
+  const older = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<AbortSignal>()
+  await using setup = await renderSessionList([], async (url, request) => {
+    if (url.pathname !== searchPath) return
+    const query = url.searchParams.get("query")
+    if (!query) return json({ status: "ready", data: [] })
+    if (query === "wal") {
+      started.resolve(request.signal)
+      await older.promise
+    }
+    return json({
+      status: "ready",
+      data: [
+        { session: session(`ses_${query}`, `Session ${query}`, 1), messageID: "msg_1", snippet: `found ${query}` },
+      ],
+    })
+  })
+  await setup.app.waitFor(() => setup.app.renderer.currentFocusedRenderable instanceof InputRenderable)
+  setup.app.mockInput.pressTab()
+  await setup.app.mockInput.typeText("wal")
+  const signal = await started.promise
+  await setup.app.waitForFrame((frame) => frame.includes("Searching messages…"))
+
+  await setup.app.mockInput.typeText("rus")
+  await setup.app.waitForFrame((frame) => frame.includes("found walrus"))
+  expect(signal.aborted).toBe(true)
+  older.resolve()
+  await setup.app.waitForVisualIdle()
+  const frame = setup.app.captureCharFrame()
+  expect(frame).toContain("Session walrus")
+  expect(frame).not.toContain("found wal ")
+})
+
+test("message search says when it is off, still being built or stopped", async () => {
+  let response: object = { status: "off", data: [] }
+  await using setup = await renderSessionList([session("ses_a", "Alpha", 2)], (url) =>
+    url.pathname === searchPath ? json(response) : undefined,
+  )
+  await setup.app.waitForFrame((frame) => frame.includes("Alpha"))
+  setup.app.mockInput.pressTab()
+  await setup.app.waitForFrame((frame) => frame.includes("Message search is off.") && !frame.includes("Alpha"))
+
+  const data = [{ session: session("ses_b", "Beta", 1), messageID: "msg_1", snippet: "beta text" }]
+  response = { status: "building", progress: { processed: 43, total: 100 }, data }
+  await setup.app.waitFor(() => setup.app.renderer.currentFocusedRenderable instanceof InputRenderable)
+  await setup.app.mockInput.typeText("be")
+  await setup.app.waitForFrame((frame) => frame.includes("still being built (43%)") && frame.includes("beta text"))
+
+  response = { status: "timeout", data: [] }
+  await setup.app.mockInput.typeText("t")
+  await setup.app.waitForFrame((frame) => frame.includes("stopped after 10 seconds"))
 })

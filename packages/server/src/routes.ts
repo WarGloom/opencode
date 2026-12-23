@@ -38,6 +38,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { LocationActivity } from "@opencode/core/location-activity"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machines } from "@opencode/core/machine/machines"
+import { SessionSearch } from "@opencode/core/session/search"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
 import { ModelsDev } from "@opencode/core/models-dev"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -102,6 +103,7 @@ const applicationServiceNodes = [
   Instance.node,
   SessionTransfer.node,
   SessionAsset.node,
+  SessionSearch.node,
   InstructionEntry.node,
   SdkPlugins.node,
   PluginUpdate.node,

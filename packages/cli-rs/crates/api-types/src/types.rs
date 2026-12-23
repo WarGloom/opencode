@@ -3257,6 +3257,55 @@ pub struct SessionStatsInfo {
 /// Output of `Client::experimental_session_stats`.
 pub type ExperimentalSessionStatsOutput = SessionStatsInfo;
 
+/// Input of `Client::experimental_session_search`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSearchInput {
+    pub limit: Option<i64>,
+    pub parent_id: Option<Option<SessionID>>,
+    pub archived: Option<bool>,
+    pub directory: Option<AbsolutePath>,
+    pub project: Option<ProjectID>,
+    pub subpath: Option<RelativePath>,
+    pub query: Option<String>,
+}
+
+literal_enum! {
+SessionSearchResponseStatus {
+    Ready => "ready",
+    Building => "building",
+    Off => "off",
+    Failed => "failed",
+    Timeout => "timeout",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionSearchResponseProgress {
+    pub processed: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionSearchResponseDataItem {
+    pub session: SessionInfo,
+    #[serde(rename = "messageID")]
+    pub message_id: SessionMessageID,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchResponse {
+    /// building: older messages may be missing until the index is complete. off: the sqlite_fts flag is off. failed: there is no usable index. timeout: the search took over 10 seconds and was stopped.
+    pub status: SessionSearchResponseStatus,
+    /// Sessions and messages indexed so far, while the index is built.
+    #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Option<SessionSearchResponseProgress>>,
+    pub data: Vec<SessionSearchResponseDataItem>,
+}
+
+/// Output of `Client::experimental_session_search`.
+pub type ExperimentalSessionSearchOutput = SessionSearchResponse;
+
 /// Input of `Client::experimental_session_import`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExperimentalSessionImportInput {

@@ -194,6 +194,39 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
       ),
     )
     .add(
+      HttpApiEndpoint.get("session.search", "/api/experimental/session/search", {
+        query: Schema.Struct({
+          ...Struct.omit(SessionsQuery.fields, ["search", "order", "cursor"]),
+          query: Schema.String.pipe(Schema.optional).annotateKey({
+            description:
+              'Words the message must all contain; the last one also matches as a prefix. Supports "exact phrase", prefix*, AND, OR and NOT. Omit to read only the index status.',
+          }),
+          limit: SessionsQuery.fields.limit.annotateKey({
+            description: "Maximum number of sessions to return, at most 100. Defaults to 50.",
+          }),
+        }),
+        success: Schema.Struct({
+          status: Schema.Literals(["ready", "building", "off", "failed", "timeout"]).annotateKey({
+            description:
+              "building: older messages may be missing until the index is complete. off: the sqlite_fts flag is off. failed: there is no usable index. timeout: the search took over 10 seconds and was stopped.",
+          }),
+          progress: Schema.Struct({ processed: NonNegativeInt, total: NonNegativeInt })
+            .pipe(Schema.optional)
+            .annotateKey({ description: "Sessions and messages indexed so far, while the index is built." }),
+          data: Schema.Array(
+            Schema.Struct({ session: PublicSessionInfo, messageID: SessionMessage.ID, snippet: Schema.String }),
+          ),
+        }).annotate({ identifier: "SessionSearchResponse" }),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.session.search",
+          summary: "Search session messages",
+          description:
+            "Experimental: may change without compatibility guarantees. Find sessions by the text of their user and assistant messages and compaction summaries, most recently updated first, each with its newest matching message.",
+        }),
+      ),
+    )
+    .add(
       HttpApiEndpoint.post("session.create", "/api/session", {
         payload: Schema.Struct({
           id: Session.ID.pipe(Schema.optional).annotate({

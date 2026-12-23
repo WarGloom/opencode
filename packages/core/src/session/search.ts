@@ -8,9 +8,13 @@ import { Project } from "@opencode/schema/project"
 import { Session } from "@opencode/schema/session"
 import type { Tool } from "@opencode/schema/tool"
 import { Database } from "../database/database.js"
+import { EffectDrizzleSqlite } from "../database/drizzle.js"
 import { SessionHistory } from "./history.js"
+import { fromRow } from "./info.js"
+import { listConditions, type ListScope } from "./list-conditions.js"
 import { SessionMessage } from "./message.js"
 import { SessionSearchIndex } from "./search-index.js"
+import { SessionSearchRunner } from "./search-runner.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 
 type DatabaseService = Database.Interface["db"]
@@ -20,6 +24,10 @@ const SNIPPET_CONTEXT = 120
 /** Characters of a tool's input shown in its one-line summary. Full text goes through the tool output limit. */
 const TOOL_SUMMARY_INPUT = 120
 const MAX_MATCHES_PER_SESSION = 3
+/** Characters around the match in a session list row, which is one line and cut at its end. */
+const ROW_CONTEXT = { before: 24, after: 200, wordStart: true }
+/** A message search stops here, so a query that reads a large index from disk cannot run on unseen. */
+const MESSAGE_SEARCH_TIMEOUT = "10 seconds"
 
 const VISIBLE_TYPES = ["user", "assistant", "compaction", "shell", "synthetic", "skill"] as const
 const VISIBLE_WITH_SYSTEM = [...VISIBLE_TYPES, "system"] as const
@@ -141,7 +149,34 @@ interface SearchInput {
   readonly offset?: number
 }
 
-interface ReadInput {
+export interface MessageSearchInput extends Omit<ListScope, "search"> {
+  readonly query?: string
+  readonly limit?: number
+}
+
+/** A session with a matching message, and the newest such message. */
+export interface MessageHit {
+  readonly sessionID: Session.ID
+  readonly messageID: SessionMessage.ID
+  readonly snippet: string
+}
+
+export interface MessageSearchOutput {
+  /**
+   * `building` results miss history that is not indexed yet. `failed` means there is no usable index, `timeout` that
+   * the search was stopped.
+   */
+  readonly status: "ready" | "building" | "failed" | "timeout"
+  /** Sessions and messages indexed so far, while building. */
+  readonly progress?: { readonly processed: number; readonly total: number }
+  readonly data: ReadonlyArray<{
+    readonly session: Session.Info
+    readonly messageID: SessionMessage.ID
+    readonly snippet: string
+  }>
+}
+
+export interface ReadInput {
   readonly sessionID: Session.ID
   readonly messageID?: SessionMessage.ID
   readonly direction?: "around" | "before" | "after"
@@ -149,8 +184,13 @@ interface ReadInput {
   readonly full?: boolean
 }
 
-interface Interface {
+export interface Interface {
   readonly search: (input?: SearchInput) => Effect.Effect<SearchOutput, IndexUnavailableError | InvalidDateError>
+  /**
+   * Sessions with a message containing every query word, most recently updated first. The last word also matches as a
+   * prefix, so results follow typing. Without a query, only the index status.
+   */
+  readonly messages: (input: MessageSearchInput) => Effect.Effect<MessageSearchOutput>
   readonly read: (input: ReadInput) => Effect.Effect<ReadOutput, SessionNotFoundError | MessageNotFoundError>
 }
 
@@ -160,20 +200,73 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
+    const runner = yield* SessionSearchRunner.make(yield* databaseFile(db))
+    /** Queries can take seconds on a large index, so they run on the main thread only when no worker can. */
+    const run = <Name extends keyof Queries>(name: Name, input: QueryInput<Name>) =>
+      runner.run(name, input).pipe(
+        Effect.flatMap((result): Effect.Effect<QueryOutput<Name>, IndexUnavailableError> => {
+          if (result._tag === "Done") return Effect.succeed(result.output)
+          if (result._tag === "IndexUnavailable")
+            return Effect.fail(new IndexUnavailableError({ reason: result.reason }))
+          return Effect.die(new Error(result.message))
+        }),
+        Effect.catchTag("SessionSearch.WorkerUnavailableError", (error) =>
+          (error.cause === undefined
+            ? Effect.void
+            : Effect.logWarning("session search worker unavailable, searching on the main thread", {
+                cause: error.cause,
+              })
+          ).pipe(Effect.andThen(runQuery(db, name, input))),
+        ),
+      )
 
     const search = Effect.fn("SessionSearch.search")(function* (input: SearchInput = {}) {
       const range = parseDateRange(input.since, input.until)
       if (range instanceof InvalidDateError) return yield* range
       const query = input.query?.trim()
       if (!query) return yield* listSessions(db, input, range)
-      return yield* searchSessions(db, { ...input, query }, range)
+      return yield* run("sessions", { ...input, query })
+    })
+
+    const messages = Effect.fn("SessionSearch.messages")(function* (
+      input: MessageSearchInput,
+    ): Effect.fn.Return<MessageSearchOutput> {
+      const state = yield* SessionSearchIndex.state(db)
+      // Before the build has created the index there is nothing to search. A newer version's index still works.
+      if (!state || state.version < SessionSearchIndex.Version) return { status: "building", data: [] }
+      if (SessionSearchIndex.current(state) && state.status === "failed") return { status: "failed", data: [] }
+      const index: Pick<MessageSearchOutput, "status" | "progress"> =
+        SessionSearchIndex.current(state) && state.status === "building"
+          ? { status: "building", progress: { processed: state.processed, total: state.total } }
+          : { status: "ready" }
+      const query = input.query?.trim()
+      if (!query) return { ...index, data: [] }
+      const hits = yield* run("messages", { ...input, query }).pipe(
+        Effect.catchTag("SessionSearch.IndexUnavailableError", () => Effect.succeed("failed" as const)),
+        Effect.timeoutOrElse({
+          duration: MESSAGE_SEARCH_TIMEOUT,
+          orElse: () => Effect.succeed("timeout" as const),
+        }),
+      )
+      if (typeof hits === "string") return { status: hits, data: [] }
+      if (hits.length === 0) return { ...index, data: [] }
+      const ids = hits.map((hit) => hit.sessionID)
+      const rows = yield* db.select().from(SessionTable).where(inArray(SessionTable.id, ids)).all().pipe(Effect.orDie)
+      const sessions = new Map(rows.map((row) => [row.id, fromRow(row)]))
+      return {
+        ...index,
+        data: hits.flatMap((hit) => {
+          const session = sessions.get(hit.sessionID)
+          return session ? [{ session, messageID: hit.messageID, snippet: hit.snippet }] : []
+        }),
+      }
     })
 
     const read = Effect.fn("SessionSearch.read")(function* (input: ReadInput) {
       return yield* readSession(db, input)
     })
 
-    return Service.of({ search, read })
+    return Service.of({ search, messages, read })
   }),
 )
 
@@ -181,6 +274,13 @@ export const node = makeGlobalNode({
   service: Service,
   layer,
   deps: [Database.node],
+})
+
+/** The database's file, unless it is in memory or lives in a Durable Object. */
+const databaseFile = Effect.fnUntraced(function* (db: DatabaseService) {
+  if (EffectDrizzleSqlite.managesTransactionsNatively(db.$client)) return undefined
+  const databases = yield* db.all<{ name: string; file: string }>("PRAGMA database_list").pipe(Effect.orDie)
+  return databases.find((item) => item.name === "main")?.file || undefined
 })
 
 const listSessions = Effect.fnUntraced(function* (
@@ -216,8 +316,9 @@ const listSessions = Effect.fnUntraced(function* (
 const searchSessions = Effect.fnUntraced(function* (
   db: DatabaseService,
   input: SearchInput & { readonly query: string },
-  range: DateRange,
 ): Effect.fn.Return<SearchOutput, IndexUnavailableError> {
+  const parsed = parseDateRange(input.since, input.until)
+  const range: DateRange = parsed instanceof InvalidDateError ? {} : parsed
   // SQLite's FTS5 MATCH parser truncates at NUL mid-quote, leaving quoted terms unterminated.
   const query = input.query.replaceAll("\0", " ")
   const expression = matchQuery(SessionSearchIndex.foldText(query))
@@ -274,6 +375,7 @@ const searchSessions = Effect.fnUntraced(function* (
       return Effect.fail(new IndexUnavailableError({ reason: "Session search index is unavailable." }))
     }),
   )
+
 
   const grouped = new Map<Session.ID, string[]>()
   for (const hit of hits) {
@@ -345,6 +447,88 @@ const searchSessions = Effect.fnUntraced(function* (
 
   return partial ? { partial: true, items } : { items }
 })
+
+const searchMessages = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  input: MessageSearchInput & { readonly query: string },
+): Effect.fn.Return<ReadonlyArray<MessageHit>, IndexUnavailableError> {
+  const folded = SessionSearchIndex.foldText(input.query.replaceAll("\0", " "))
+  // Words are used when the query is not valid syntax, as while an operator's right side is still being typed.
+  const words = quotedWords(folded).filter((word) => !/^"(?:AND|OR|NOT)"$/.test(word))
+  if (words.length === 0) return []
+  const conditions = listConditions(db, input)
+  // CROSS JOIN keeps the index scan first: SQLite otherwise picks a plan that took up to 15 times as long over 862,000
+  // entries. Message IDs ascend over time, so the greatest is the newest.
+  const hits = yield* matchOrFallback(folded, `${words.join(" AND ")}*`, (expression) =>
+    db.all<{ session_id: string; message_id: string }>(sql`
+      SELECT hit.session_id AS session_id, hit.message_id AS message_id
+      FROM (
+        SELECT d.session_id AS session_id, max(d.source_id) AS message_id
+        FROM session_search
+        CROSS JOIN session_search_document AS d ON d.id = session_search.rowid
+        WHERE session_search MATCH ${expression} AND d.source_id <> d.session_id
+        GROUP BY d.session_id
+      ) AS hit
+      CROSS JOIN session_v2 ON session_v2.id = hit.session_id
+      ${conditions.length > 0 ? sql`WHERE ${and(...conditions)}` : sql``}
+      ORDER BY session_v2.time_updated DESC, session_v2.id DESC
+      LIMIT ${clamp(input.limit ?? 50, 1, 100)}
+    `),
+  )
+  if (hits.length === 0) return []
+  const ids = hits.map((hit) => SessionMessage.ID.make(hit.message_id))
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(inArray(SessionMessageTable.id, ids))
+    .all()
+    .pipe(Effect.orDie)
+  const messages = new Map((yield* decodeWindowRows(db, rows)).map((decoded) => [decoded.row.id, decoded.message]))
+  const terms = parseSnippetTerms(input.query)
+  return hits.flatMap((hit) => {
+    const messageID = SessionMessage.ID.make(hit.message_id)
+    const message = messages.get(messageID)
+    if (!message) return []
+    const snippet = makeSnippet(extractIndexedText(message), terms, ROW_CONTEXT)
+    return [{ sessionID: Session.ID.make(hit.session_id), messageID, snippet }]
+  })
+})
+
+/** Matches a query as FTS5 syntax when it has any, or as plain words when it has none or the syntax is broken. */
+const matchOrFallback = <A, E>(
+  folded: string,
+  fallback: string,
+  match: (expression: string) => Effect.Effect<A, E>,
+) => {
+  const plain = match(fallback).pipe(
+    Effect.catch((error) => {
+      if (!SessionSearchIndex.isQueryError(error)) return Effect.die(error)
+      return Effect.fail(new IndexUnavailableError({ reason: "Session search index is unavailable." }))
+    }),
+  )
+  if (!hasFtsSyntax(folded)) return plain
+  return match(folded).pipe(
+    Effect.catch((error) => (SessionSearchIndex.isQueryError(error) ? plain : Effect.die(error))),
+  )
+}
+
+/** The queries that scan the index, by the name the worker is asked for them. */
+export interface Queries {
+  readonly sessions: typeof searchSessions
+  readonly messages: typeof searchMessages
+}
+export type QueryInput<Name extends keyof Queries> = Parameters<Queries[Name]>[1]
+export type QueryOutput<Name extends keyof Queries> = Effect.Success<ReturnType<Queries[Name]>>
+
+const queries: {
+  readonly [Name in keyof Queries]: (
+    db: DatabaseService,
+    input: QueryInput<Name>,
+  ) => Effect.Effect<QueryOutput<Name>, IndexUnavailableError>
+} = { sessions: searchSessions, messages: searchMessages }
+
+export const runQuery = <Name extends keyof Queries>(db: DatabaseService, name: Name, input: QueryInput<Name>) =>
+  queries[name](db, input)
 
 /**
  * Reads up to `limit` messages around, before or after `messageID`, or from the newest (around, before) or oldest
@@ -718,6 +902,19 @@ function matchQuery(folded: string) {
     .join(" AND ")
 }
 
+function hasFtsSyntax(query: string) {
+  return /["*]|\b(?:AND|OR|NOT)\b/.test(query)
+}
+
+/** Each word as an FTS5 string, so nothing in it is read as syntax. */
+function quotedWords(folded: string) {
+  return folded.split(/\s+/).flatMap((raw) => {
+    const cleaned = raw.replaceAll('"', "")
+    if (!/[\p{L}\p{N}]/u.test(cleaned)) return []
+    return [`"${cleaned}"`]
+  })
+}
+
 /**
  * Normalizes `text` the same way FTS5 + `Folds` index it while keeping a map back to original character offsets,
  * so the returned excerpt centers on accented or stemmed matches while preserving the original spelling.
@@ -732,14 +929,25 @@ function parseSnippetTerms(query: string) {
   ).toSorted((a, b) => b.length - a.length)
 }
 
-function makeSnippet(text: string, terms: ReadonlyArray<string>) {
+function makeSnippet(
+  text: string,
+  terms: ReadonlyArray<string>,
+  /** `wordStart` prefers a match that starts a word, so "port" is not shown inside "support". */
+  context: { readonly before: number; readonly after: number; readonly wordStart?: boolean } = {
+    before: SNIPPET_CONTEXT,
+    after: SNIPPET_CONTEXT,
+  },
+) {
   const { normalized, offsets } = normalizeWithOffsets(text)
-  const exact = terms.map((term) => normalized.indexOf(term)).find((at) => at >= 0)
+  const word = context.wordStart
+    ? terms.map((term) => normalized.search(new RegExp(`(?<![\\p{L}\\p{N}])${term}`, "u"))).find((at) => at >= 0)
+    : undefined
+  const exact = word ?? terms.map((term) => normalized.indexOf(term)).find((at) => at >= 0)
   const stemmed =
     exact !== undefined ? exact : terms.map((term) => normalized.indexOf(stemPrefix(term))).find((at) => at >= 0)
   const origin = stemmed !== undefined ? (offsets[stemmed] ?? 0) : 0
-  const start = Math.max(0, origin - SNIPPET_CONTEXT)
-  const end = Math.min(text.length, origin + SNIPPET_CONTEXT)
+  const start = Math.max(0, origin - context.before)
+  const end = Math.min(text.length, origin + context.after)
   const body = text.slice(start, end).replace(/\s+/g, " ").trim()
   return `${start > 0 ? "…" : ""}${body}${end < text.length ? "…" : ""}`
 }
