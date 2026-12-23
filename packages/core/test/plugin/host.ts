@@ -188,6 +188,10 @@ export function host(overrides: Overrides = {}): Plugin.Context {
     },
     shell: overrides.shell ?? {
       hook: () => Effect.die("unused shell.hook"),
+      create: () => Effect.die("unused shell.create"),
+      get: () => Effect.die("unused shell.get"),
+      output: () => Effect.die("unused shell.output"),
+      remove: () => Effect.die("unused shell.remove"),
     },
     tool: overrides.tool ?? {
       transform: () => Effect.die("unused tool.transform"),

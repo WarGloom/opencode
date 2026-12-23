@@ -55,6 +55,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Permission } from "@opencode/core/permission"
 import { Reference } from "@opencode/core/reference"
 import { Rpc } from "@opencode/core/rpc"
+import { Shell } from "@opencode/core/shell"
 import { Skill } from "@opencode/core/skill"
 import { SkillDiscovery } from "@opencode/core/skill/discovery"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -179,6 +180,7 @@ export const makePluginTestLayer = (
       PushSender.node,
       Reference.node,
       Rpc.node,
+      Shell.node,
       Skill.node,
       SkillDiscovery.node,
       Tool.node,

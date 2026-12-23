@@ -252,6 +252,7 @@ export function fromPromise(plugin: Plugin) {
         const ProviderEndpoints = ClientApi.groups["server.provider"].endpoints
         const ReferenceEndpoints = ClientApi.groups["server.reference"].endpoints
         const SessionEndpoints = ClientApi.groups["server.session"].endpoints
+        const ShellEndpoints = ClientApi.groups["server.shell"].endpoints
         const SkillEndpoints = ClientApi.groups["server.skill"].endpoints
         const VcsEndpoints = ClientApi.groups["server.vcs"].endpoints
         const WebSearchEndpoints = ClientApi.groups["server.websearch"].endpoints
@@ -836,6 +837,10 @@ export function fromPromise(plugin: Plugin) {
           shell: {
             hook: (name, callback) =>
               register(host.shell.hook(name, (event) => Effect.promise(() => Promise.resolve(callback(event))))),
+            create: adaptApiMethod(ShellEndpoints["shell.create"], host.shell.create),
+            get: adaptApiMethod(ShellEndpoints["shell.get"], host.shell.get),
+            output: adaptApiMethod(ShellEndpoints["shell.output"], host.shell.output),
+            remove: adaptApiMethod(ShellEndpoints["shell.remove"], host.shell.remove),
           },
         }
 

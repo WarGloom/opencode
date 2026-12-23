@@ -43,6 +43,7 @@ import { PushSender } from "../push/sender.js"
 import { Reference } from "../reference.js"
 import { Rpc } from "../rpc.js"
 import { AbsolutePath, type DeepMutable } from "../schema.js"
+import { Shell } from "../shell.js"
 import { Skill } from "../skill.js"
 import { Tool } from "../tool.js"
 import { Workspace } from "../workspace.js"
@@ -85,6 +86,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   const location = yield* Location.Service
   const reference = yield* Reference.Service
   const rpc = yield* Rpc.Service
+  const shells = yield* Shell.Service
   const skill = yield* Skill.Service
   const tools = yield* Tool.Service
   const vcs = yield* Vcs.Service
@@ -139,6 +141,24 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
     Effect.gen(function* () {
       return { location: locationInfo(yield* Location.Service), data: yield* effect }
     }).pipe(Effect.provide(locations.get(ref)))
+
+  const shellAt = <A, E>(
+    input: { readonly location?: { readonly directory?: string } },
+    use: (shell: Shell.Interface) => Effect.Effect<A, E>,
+  ) => {
+    const ref = locationRef(input)
+    return ref && !isCurrentLocation(ref) ? atLocation(ref, Effect.flatMap(Shell.Service, use)) : response(use(shells))
+  }
+  // A command the previous server started stays unknown until the daemon's inventory arrives, which can take longer than
+  // Shell waits for it. A plugin has to be able to trust a not-found answer, so look once more when it has arrived.
+  const knownShell =
+    <A>(use: (shell: Shell.Interface) => Effect.Effect<A, Shell.NotFoundError>) =>
+    (shell: Shell.Interface) =>
+      use(shell).pipe(
+        Effect.catchTag("Shell.NotFoundError", () =>
+          Effect.suspend(() => shell.pendingRecovery?.() ?? Effect.void).pipe(Effect.andThen(use(shell))),
+        ),
+      )
 
   const sessionPermission = (input: Parameters<Plugin.Context["permission"]["get"]>[0]) =>
     permission
@@ -692,6 +712,23 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
     },
     shell: {
       hook: (name, callback) => hooks.register("shell", name, callback),
+      create: (input) =>
+        shellAt(input, (shell) =>
+          shell.create({
+            command: input.command,
+            cwd: input.cwd,
+            timeout: input.timeout,
+            metadata: input.metadata,
+          }),
+        ),
+      get: (input) => shellAt(input, knownShell((shell) => shell.get(input.id))),
+      output: (input) =>
+        shellAt(input, knownShell((shell) => shell.output(input.id, { cursor: input.cursor, limit: input.limit }))),
+      remove: (input) =>
+        shellAt(input, knownShell((shell) => shell.remove(input.id))).pipe(
+          Effect.catchTag("Shell.NotFoundError", () => Effect.void),
+          Effect.asVoid,
+        ),
     },
     tool: {
       transform: tools.transform,
@@ -970,6 +1007,7 @@ export const requirements = LayerNode.group([
   Location.node,
   Reference.node,
   Rpc.node,
+  Shell.node,
   Skill.node,
   Tool.node,
   Vcs.node,
