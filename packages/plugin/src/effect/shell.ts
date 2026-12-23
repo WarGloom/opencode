@@ -1,3 +1,4 @@
+import type { ShellApi } from "@opencode/client/effect/api"
 import type { Hooks } from "./registration.js"
 
 export interface ShellCreateBefore {
@@ -12,6 +13,11 @@ export interface ShellHooks {
   readonly "create.before": ShellCreateBefore
 }
 
-export interface ShellDomain {
+/**
+ * Shell commands of a Location. They run in the process daemon when it is available, so they outlive a planned server
+ * restart; `metadata` comes back on every read. `get`, `output` and `remove` wait for the daemon's inventory after a
+ * restart, so a not-found error means that the command is gone.
+ */
+export interface ShellDomain extends Pick<ShellApi<unknown>, "create" | "get" | "output" | "remove"> {
   readonly hook: Hooks<ShellHooks>
 }
