@@ -188,7 +188,10 @@ export class DaemonError extends Data.TaggedError("PersistentPty.DaemonError")<{
 
 export interface DaemonTransport {
   readonly request: (value: object, start?: boolean) => Effect.Effect<WireResponse, DaemonError>
-  readonly requestIfRunning: (value: object) => Effect.Effect<WireResponse | undefined, DaemonError>
+  readonly requestIfRunning: (
+    value: object,
+    options?: { readonly waitForReply: boolean },
+  ) => Effect.Effect<WireResponse | undefined, DaemonError>
   /** Waits on its own connection, with no timeout, until the pipe process exits. Never starts the daemon. */
   readonly wait: (id: number) => Effect.Effect<Exited, DaemonError>
   readonly shutdown: Effect.Effect<WireResponse | undefined, DaemonError>
@@ -374,23 +377,24 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
       )
     })
 
-  const attempt = (value: object, shouldStart: boolean) =>
-    withRegistration(shouldStart, (current) => oneShot(current, value))
+  const attempt = (value: object, shouldStart: boolean, waitForReply: boolean) =>
+    withRegistration(shouldStart, (current) => oneShot(current, value, waitForReply))
 
-  const request = Effect.fnUntraced(function* (value: object, shouldStart = false) {
-    return yield* attempt(value, shouldStart).pipe(
+  const request = Effect.fnUntraced(function* (value: object, shouldStart = false, waitForReply = false) {
+    const send = () => attempt(value, shouldStart, waitForReply)
+    return yield* send().pipe(
       Effect.catch((error) => {
-        if (error.kind === "registration") return attempt(value, shouldStart)
+        if (error.kind === "registration") return send()
         if (error.kind !== "connect") return Effect.fail(error)
         registration = undefined
         if (!shouldStart) return Effect.fail(error)
-        return attempt(value, true)
+        return send()
       }),
     )
   })
 
-  const requestIfRunning = (value: object) =>
-    request(value).pipe(
+  const requestIfRunning: DaemonTransport["requestIfRunning"] = (value, options) =>
+    request(value, false, options?.waitForReply).pipe(
       Effect.catch((error) => (error.kind === "connect" ? Effect.succeed(undefined) : Effect.fail(error))),
     )
 
@@ -522,22 +526,23 @@ async function openOwner(registration: Registration, ticket: string | undefined,
   }
 }
 
-const oneShot = Effect.fnUntraced(function* (registration: Registration, request: object) {
+const oneShot = Effect.fnUntraced(function* (registration: Registration, request: object, waitForReply = false) {
   const payload = yield* Effect.try({
     try: () => encode({ token: registration.token, request }),
     catch: (cause) => failure("protocol", cause),
   })
   let dispatched = false
-  return yield* Effect.acquireUseRelease(
-    Effect.tryPromise({
-      try: (signal) =>
-        new Promise<net.Socket>((resolve, reject) => {
-          const socket = net.createConnection({ path: registration.socket, signal })
-          socket.once("connect", () => resolve(socket))
-          socket.once("error", reject)
-        }),
-      catch: (cause) => failure("connect", cause),
-    }),
+  const connect = Effect.tryPromise({
+    try: (signal) =>
+      new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.createConnection({ path: registration.socket, signal })
+        socket.once("connect", () => resolve(socket))
+        socket.once("error", reject)
+      }),
+    catch: (cause) => failure("connect", cause),
+  })
+  const exchange = Effect.acquireUseRelease(
+    waitForReply ? connect.pipe(Effect.interruptible) : connect,
     (socket) =>
       Effect.gen(function* () {
         yield* Effect.try({
@@ -570,7 +575,9 @@ const oneShot = Effect.fnUntraced(function* (registration: Registration, request
         return response
       }),
     (socket) => Effect.sync(() => socket.destroy()),
-  ).pipe(
+  )
+  if (waitForReply) return yield* exchange
+  return yield* exchange.pipe(
     Effect.timeoutOrElse({
       duration: Duration.seconds(5),
       orElse: () =>

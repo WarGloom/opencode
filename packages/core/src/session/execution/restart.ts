@@ -897,20 +897,30 @@ export const layer = (options?: Options) =>
         reattached: Set<string>,
       ) {
         const shell = background.status === "running" ? yield* shellOf(recovery.sessionID) : undefined
-        const info =
-          shell && Schema.is(ID)(recovery.shellID)
-            ? yield* shell.get(recovery.shellID).pipe(Effect.option)
-            : Option.none()
-        if (!shell || Option.isNone(info)) return yield* recoverToolJob(background, recovery, notices)
-        reattached.add(info.value.id)
-        yield* ShellTool.reattach({
-          shell,
-          jobs,
-          sessions: notices,
-          sessionID: recovery.sessionID,
-          info: info.value,
-          notificationID: background.notificationID,
+        const id = recovery.shellID
+        if (!shell || !Schema.is(ID)(id)) return yield* recoverToolJob(background, recovery, notices)
+        const attach = Effect.gen(function* () {
+          const info = yield* shell.get(id).pipe(Effect.option)
+          if (Option.isNone(info)) {
+            yield* recoverToolJob(background, recovery, notices)
+            return
+          }
+          reattached.add(info.value.id)
+          yield* ShellTool.reattach({
+            shell,
+            jobs,
+            sessions: notices,
+            sessionID: recovery.sessionID,
+            info: info.value,
+            notificationID: background.notificationID,
+          })
         })
+        const pending = shell.pendingRecovery?.()
+        if (pending) {
+          reattached.add(id)
+          return yield* shell.watch(pending.pipe(Effect.andThen(attach)))
+        }
+        yield* attach
       })
 
       // A server that stopped (shut down or killed) during a foreground shell call leaves the call unsettled, its
@@ -924,7 +934,7 @@ export const layer = (options?: Options) =>
         if (calls.length === 0) return
         const shell = yield* shellOf(sessionID)
         if (!shell) return
-        yield* Effect.forEach(
+        const settle = (late: boolean) => Effect.forEach(
           calls,
           Effect.fnUntraced(function* (call) {
             const info = yield* shell.byToolCall({
@@ -933,16 +943,20 @@ export const layer = (options?: Options) =>
               callID: call.part.id,
             })
             if (!info) return
-            const result = ShellTool.backgroundToolResult(info)
-            if (!isReadonlyArrayNonEmpty(result.content)) return
-            yield* bus.publish(SessionEvent.Tool.Success, {
-              sessionID,
-              assistantMessageID: call.assistantMessageID,
-              id: call.part.id,
-              content: result.content,
-              metadata: result.metadata,
-              executed: call.part.executed === true,
-            })
+            // After the boot sweep releases this session, its original tool part may already be settled.
+            // Deliver the late result as a completion notice rather than rewriting that part.
+            if (!late) {
+              const result = ShellTool.backgroundToolResult(info)
+              if (!isReadonlyArrayNonEmpty(result.content)) return
+              yield* bus.publish(SessionEvent.Tool.Success, {
+                sessionID,
+                assistantMessageID: call.assistantMessageID,
+                id: call.part.id,
+                content: result.content,
+                metadata: result.metadata,
+                executed: call.part.executed === true,
+              })
+            }
             // Backgrounded but stopped before the call was settled: its job row was already reattached (and, for a
             // command that already finished, may even be done).
             if (reattached.has(info.id)) return
@@ -956,6 +970,9 @@ export const layer = (options?: Options) =>
           }),
           { discard: true },
         )
+        const pending = shell.pendingRecovery?.()
+        if (pending) return yield* shell.watch(pending.pipe(Effect.andThen(settle(true))))
+        yield* settle(false)
       })
 
       // Ends the work a dead worker left: its saved execute runs and Code Mode shells. Runs after recovery, so a script

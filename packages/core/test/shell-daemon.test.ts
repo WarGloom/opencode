@@ -520,14 +520,54 @@ describe("Shell on the process daemon", () => {
       const before = lists()
       const first = yield* server.at(place).pipe(Effect.forkChild({ startImmediately: true }))
       yield* until(() => lists() > before)
-      const interrupting = yield* Fiber.interrupt(first).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(first)
       env.daemon.holdList.until = undefined
       release()
-      yield* Fiber.join(interrupting)
       // Recovery ran to the end, and is not run again.
       const runs = yield* server.at(place)
       expect(runs.list().map((run) => run.info.id)).toEqual([created.id])
       expect(lists()).toBe(before + 1)
+    }),
+  )
+
+  it.effect("unblocks all callers after one deadline and still adopts a late inventory", () =>
+    Effect.gen(function* () {
+      const env = yield* daemonShells()
+      const inherited = yield* env.withShell(env.directory, (shell) =>
+        shell.create({ shell: "/bin/sh", command: "inherited" }),
+      )
+      const reply = Promise.withResolvers<void>()
+      env.daemon.holdList.until = reply.promise
+      yield* Effect.addFinalizer(() => Effect.sync(reply.resolve))
+      const count = () => env.daemon.ops.filter((op) => op === "list").length
+      const before = count()
+      const opening = yield* env.openLocation(env.directory).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* until(() => count() > before)
+      yield* TestClock.adjust("30 seconds")
+      expect(opening.pollUnsafe()).toBeUndefined()
+      const concurrent = yield* env.openLocation(env.directory).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("30 seconds")
+      yield* until(() => opening.pollUnsafe() !== undefined && concurrent.pollUnsafe() !== undefined)
+      const first = yield* Fiber.join(opening)
+      const second = yield* Fiber.join(concurrent)
+      yield* Effect.addFinalizer(() => Effect.all([first.close, second.close], { discard: true }))
+      const later = yield* env.openLocation(env.directory)
+      yield* Effect.addFinalizer(() => later.close)
+      expect(yield* later.shell.list()).toEqual([])
+
+      const created = yield* first.shell.create({ shell: "/bin/sh", command: "new" })
+      env.daemon.holdList.until = undefined
+      reply.resolve()
+      yield* until(() => env.daemon.waiters(1) > 0)
+      expect((yield* later.shell.list()).map((info) => info.id).sort()).toEqual([created.id, inherited.id].sort())
+      expect(env.daemon.waiters(1)).toBe(1)
+      expect(env.daemon.waiters(2)).toBe(1)
+      expect(env.created()).toHaveLength(2)
+      expect(env.spawned()).toBe(0)
+      env.daemon.exit(1, 0)
+      env.daemon.exit(2, 0)
+      expect((yield* second.shell.wait(inherited.id)).status).toBe("exited")
+      expect((yield* later.shell.wait(created.id)).status).toBe("exited")
     }),
   )
 
@@ -560,7 +600,7 @@ describe("Shell on the process daemon", () => {
       yield* Effect.promise(() => writeFile(orphan, "orphan"))
       yield* Effect.promise(() => utimes(orphan, expired, expired))
 
-      yield* Shell.cleanup().pipe(
+      const sweep = Shell.cleanup().pipe(
         Effect.provide(
           AppNodeBuilder.build(LayerNode.group([FSUtil.node, Global.node, PersistentPty.node]), [
             Global.node.replace(env.global),
@@ -569,6 +609,19 @@ describe("Shell on the process daemon", () => {
         ),
       )
 
+      // A failed list is not evidence that the expired capture belongs to no running process.
+      const reply = Promise.withResolvers<void>()
+      env.daemon.holdList.until = reply.promise
+      const lists = () => env.daemon.ops.filter((op) => op === "list").length
+      const before = lists()
+      const sweeping = yield* sweep.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* until(() => lists() > before)
+      env.daemon.holdList.until = undefined
+      reply.reject(new Error("list connection dropped"))
+      yield* Fiber.join(sweeping)
+      expect(existsSync(ids.running.file)).toBe(true)
+
+      yield* sweep
       expect(existsSync(ids.running.file)).toBe(true)
       expect(existsSync(ids.finished.file)).toBe(false)
       expect(existsSync(orphan)).toBe(false)

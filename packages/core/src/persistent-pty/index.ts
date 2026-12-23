@@ -487,7 +487,10 @@ const makeLayer = (options: Options = {}) =>
       )
 
       const listPipes = Effect.fn("PersistentPty.listPipes")(function* () {
-        const response = yield* daemon.requestIfRunning({ op: "list", mode: "pipe" }).pipe(Effect.mapError(pipeError))
+        // A late list is not an empty list: callers use it to adopt commands or delete their output.
+        const response = yield* daemon
+          .requestIfRunning({ op: "list", mode: "pipe" }, { waitForReply: true })
+          .pipe(Effect.mapError(pipeError))
         if (!response) return []
         if (response.type !== "processes") return yield* unexpectedPipe(response)
         return response.processes.map(toPipeInfo)
