@@ -43,6 +43,7 @@ import { SessionSearchBuild } from "@opencode/core/session/search-build"
 import { ModelsDev } from "@opencode/core/models-dev"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionDrain } from "@opencode/core/session/drain"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Automation } from "@opencode/core/automation"
 import { PluginUpdate } from "@opencode/core/plugin/update"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
@@ -96,6 +97,8 @@ const applicationServiceNodes = [
   EventLogger.node,
   httpClient,
   Job.node,
+  // Settles the rows of ended subagents that no live job owns when a client cancels them.
+  SubagentJob.node,
   Project.node,
   Project.sweepNode,
   Worktree.node,

@@ -30,6 +30,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { Provider } from "@opencode/core/provider"
 import { Permission } from "@opencode/core/permission"
 import { Session } from "@opencode/core/session"
+import { Event } from "@opencode/schema/job"
 import { Skill } from "@opencode/schema/skill"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -103,6 +104,71 @@ describe("subagent admission lifecycle", () => {
       expect(notices).toEqual([notificationID])
     }),
   )
+  // The durable state a restart leaves before the plugin recovers a generation: a row and an admission without a Job.
+  const interruptedGeneration = Effect.fnUntraced(function* (
+    fixture: Effect.Success<typeof admissionFixture>,
+    admissionID: string,
+    status: "running" | "cancelled",
+  ) {
+    const { host, input, parent } = fixture
+    const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID, target: { kind: "create" } })
+    const store = yield* SubagentAdmissionStore.Service
+    const entry = yield* store.get("lifetime-owner", admissionID)
+    if (!entry) throw new Error("Missing prepared admission")
+    yield* store.put({ ...entry, status, generation: admissionID })
+    const db = (yield* Database.Service).db
+    yield* db.insert(JobTable).values({
+      id: prepared.childSessionID, notification_id: SessionMessage.ID.make(`msg_subagent_${admissionID}`),
+      session_id: parent.id, child_session_id: prepared.childSessionID, kind: "subagent", status: "running",
+      recovery: { kind: "subagent", pluginID: "lifetime-owner", admissionID, generation: admissionID,
+        childSessionID: prepared.childSessionID, parentSessionID: parent.id, agent: entry.agent,
+        description: "interrupted", completion: "parent" },
+    }).run()
+    return prepared.childSessionID
+  })
+
+  it.live("settles the row of a generation cancelled before its recovery started a Job", () =>
+    Effect.gen(function* () {
+      const fixture = yield* admissionFixture
+      const { sessions, host, parent, bus } = fixture
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const childSessionID = yield* interruptedGeneration(fixture, "denied", "running")
+      const jobs = yield* Job.Service
+      const updates: unknown[] = []
+      yield* bus.listen((event) => Effect.sync(() => {
+        if (event.type === Event.Updated.type) updates.push(event.data)
+      }))
+
+      yield* host.experimental.subagent.cancel({ admissionID: "denied" })
+
+      expect(yield* jobs.backgroundJobs).toEqual([])
+      expect(updates).toMatchObject([{ info: { kind: "subagent", id: childSessionID, status: "cancelled" } }])
+      expect(yield* sessions.inbox(parent.id)).toEqual([])
+    }),
+  )
+
+  it.live("settles orphan rows at restart without reviving their child and keeps recoverable ones", () =>
+    Effect.gen(function* () {
+      const fixture = yield* admissionFixture
+      const { sessions, parent, llm } = fixture
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const orphan = yield* interruptedGeneration(fixture, "orphan", "cancelled")
+      const recoverable = yield* interruptedGeneration(fixture, "recoverable", "running")
+      const store = yield* SessionStore.Service
+      yield* store.claim(orphan)
+      const jobs = yield* Job.Service
+      const restart = yield* SessionRestart.Service
+
+      yield* restart.resumeSuspendedSessions
+
+      expect((yield* jobs.backgroundJobs).map((job) => job.id)).toEqual([recoverable])
+      expect(yield* store.listSuspended()).toEqual([])
+      expect(yield* sessions.messages({ sessionID: orphan })).toEqual([])
+      expect(yield* sessions.inbox(parent.id)).toEqual([])
+      expect(yield* llm.requests()).toEqual([])
+    }),
+  )
+
   for (const boundary of ["drain", "recheck"] as const) {
     const completion = boundary === "drain" ? "parent" : "none"
     it.live(`releases a plugin generation after a descendant inbox blocker clears through ${boundary} (completion: ${completion})`, () =>
@@ -1030,8 +1096,23 @@ describe("subagent admission lifecycle", () => {
         .toBe("Unavailable subagent model or variant")
       expect(approvals).toBe(1)
 
+      // The member still owns a background command, and its next turn has a parked notice.
+      const jobs = yield* Job.Service
+      yield* jobs.start({
+        id: "sh_member",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: anchor.childSessionID, shellID: "sh_member", command: "serve" },
+        background: true,
+        run: Effect.never,
+      })
+      yield* sessions.synthetic({ sessionID: anchor.childSessionID, text: "The server restarted", resume: false })
+
       const revoked = yield* host.experimental.subagent.cancel({ admissionID: anchor.admissionID })
       expect(revoked).toEqual({ ...provisioned, revoked: true })
+      // Neither can wake the revoked member any more.
+      expect(yield* jobs.get("sh_member")).toBeUndefined()
+      expect(yield* jobs.pendingBackground).toEqual([])
+      expect(yield* sessions.inbox(anchor.childSessionID)).toEqual([])
       expect(yield* host.experimental.subagent.cancel({ admissionID: anchor.admissionID })).toEqual(revoked)
       expect((yield* host.experimental.subagent.get({ admissionID: "mail-1" }))?.status).toBe("cancelled")
       // The default variant passes availability, so the revoked anchor itself is what rejects.

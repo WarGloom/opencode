@@ -1097,7 +1097,19 @@ export const layer = (options?: Options) =>
           yield* transferWakeOnRestart()
           const owned = yield* admissions.resumableChildren
           const active = yield* execution.active
+          // An orphan row must not keep its child in recovery. A claim left with it belongs to a turn that its owner
+          // cancelled just before the crash, so it is dropped like the claim of a cancelled Job. Phase 4 pokes parents.
+          const orphans = yield* SubagentJob.settleOrphans({ jobs, admissions, poke: () => Effect.void })
           const allPending = yield* jobs.pendingBackground
+          if (orphans.length > 0) {
+            const claimed = new Set(yield* store.listSuspended())
+            for (const { childSessionID } of orphans) {
+              if (!claimed.has(childSessionID) || active.has(childSessionID) || owned.has(childSessionID)) continue
+              if (allPending.some(({ recovery }) => recovery.kind === "subagent" && recovery.childSessionID === childSessionID))
+                continue
+              yield* SessionDoorbell.abandon(db, childSessionID)
+            }
+          }
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned
           // below, so their unsettled calls must not be recovered or settled as live work first. A stale
           // cancelled row is superseded when a newer running row names the same child.
