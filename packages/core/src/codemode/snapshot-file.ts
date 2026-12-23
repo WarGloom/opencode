@@ -107,17 +107,26 @@ const layer = Layer.effect(
     const sweep = Effect.fn("CodeModeSnapshotFile.sweep")(function* (options: CodeModeSnapshots.SweepOptions) {
       const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => [] as Array<string>))
       const targets = names.filter((name) => name.endsWith(EXTENSION) || name.endsWith(TEMPORARY))
-      // A keep lookup can be a database query; don't pay for it when there is nothing to remove.
       if (targets.length === 0) return
-      const keep = yield* options.keep
       const now = yield* Clock.currentTimeMillis
       const cutoff = now - Duration.toMillis(options.maxAge ?? RETENTION)
       const graceCutoff = now - Duration.toMillis(GRACE)
-      yield* Effect.forEach(
+      const check = Math.max(cutoff, graceCutoff)
+      const candidates = yield* Effect.filter(
         targets,
+        (name) =>
+          fs.stat(path.join(directory, name)).pipe(
+            Effect.map((info) => Option.exists(info.mtime, (mtime) => mtime.getTime() < check)),
+            Effect.orElseSucceed(() => false),
+          ),
+        { concurrency: 8 },
+      )
+      const keep = candidates.some((name) => name.endsWith(EXTENSION)) ? yield* options.keep : undefined
+      yield* Effect.forEach(
+        candidates,
         (name) => {
           const target = path.join(directory, name)
-          const kept = name.endsWith(EXTENSION) && keep.has(name.slice(0, -EXTENSION.length))
+          const kept = name.endsWith(EXTENSION) && keep?.has(name.slice(0, -EXTENSION.length))
           return removeIfOlder(target, kept ? cutoff : graceCutoff)
         },
         { concurrency: 8, discard: true },
