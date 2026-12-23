@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { existsSync, readdirSync, realpathSync } from "node:fs"
 import { appendFile, mkdir, rm, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Context, Effect, Fiber, Layer } from "effect"
+import { Context, Effect, Fiber, Layer, Option } from "effect"
 import { TestClock } from "effect/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { PersistentPty } from "@opencode/core/persistent-pty"
@@ -530,7 +530,7 @@ describe("Shell on the process daemon", () => {
     }),
   )
 
-  it.effect("unblocks all callers after one deadline and still adopts a late inventory", () =>
+  it.effect("boots a Location before inventory and bounds shell reads without losing late commands", () =>
     Effect.gen(function* () {
       const env = yield* daemonShells()
       const inherited = yield* env.withShell(env.directory, (shell) =>
@@ -543,19 +543,21 @@ describe("Shell on the process daemon", () => {
       const before = count()
       const opening = yield* env.openLocation(env.directory).pipe(Effect.forkChild({ startImmediately: true }))
       yield* until(() => count() > before)
-      yield* TestClock.adjust("30 seconds")
-      expect(opening.pollUnsafe()).toBeUndefined()
-      const concurrent = yield* env.openLocation(env.directory).pipe(Effect.forkChild({ startImmediately: true }))
-      yield* TestClock.adjust("30 seconds")
-      yield* until(() => opening.pollUnsafe() !== undefined && concurrent.pollUnsafe() !== undefined)
+      yield* until(() => opening.pollUnsafe() !== undefined)
       const first = yield* Fiber.join(opening)
-      const second = yield* Fiber.join(concurrent)
-      yield* Effect.addFinalizer(() => Effect.all([first.close, second.close], { discard: true }))
+      yield* Effect.addFinalizer(() => first.close)
+      const created = yield* first.shell.create({ shell: "/bin/sh", command: "new" })
+      const reading = yield* first.shell.list().pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("30 seconds")
+      expect(reading.pollUnsafe()).toBeUndefined()
+      const concurrent = yield* first.shell.get(inherited.id).pipe(Effect.option, Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("30 seconds")
+      expect((yield* Fiber.join(reading)).map((info) => info.id)).toEqual([created.id])
+      expect(yield* Fiber.join(concurrent)).toEqual(Option.none())
       const later = yield* env.openLocation(env.directory)
       yield* Effect.addFinalizer(() => later.close)
-      expect(yield* later.shell.list()).toEqual([])
+      expect((yield* later.shell.list()).map((info) => info.id)).toEqual([created.id])
 
-      const created = yield* first.shell.create({ shell: "/bin/sh", command: "new" })
       env.daemon.holdList.until = undefined
       reply.resolve()
       yield* until(() => env.daemon.waiters(1) > 0)
@@ -566,7 +568,7 @@ describe("Shell on the process daemon", () => {
       expect(env.spawned()).toBe(0)
       env.daemon.exit(1, 0)
       env.daemon.exit(2, 0)
-      expect((yield* second.shell.wait(inherited.id)).status).toBe("exited")
+      expect((yield* first.shell.wait(inherited.id)).status).toBe("exited")
       expect((yield* later.shell.wait(created.id)).status).toBe("exited")
     }),
   )

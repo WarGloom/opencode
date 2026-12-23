@@ -2,7 +2,7 @@ export * as PersistentPty from "./index.js"
 
 import { stat } from "node:fs/promises"
 import path from "node:path"
-import { Context, Effect, FiberSet, Layer, Schema, Stream } from "effect"
+import { Context, Effect, Exit, FiberSet, Layer, Schema, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
   Added,
@@ -177,7 +177,13 @@ export interface Interface {
   /** Kills the process if it still runs and forgets it; the output file is left alone. */
   readonly terminatePipe: (id: number) => Effect.Effect<void, UnavailableError | RequestError>
   /** Never starts the daemon; empty when none is running. */
-  readonly listPipes: () => Effect.Effect<PipeInfo[], UnavailableError | RequestError>
+  readonly listPipes: (recovery?: PipeRecovery) => Effect.Effect<PipeInfo[], UnavailableError | RequestError>
+}
+
+type PipeRecovery = {
+  readonly directory: string
+  readonly workspaceID?: string
+  readonly adopt: (pipes: PipeInfo[]) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/PersistentPty") {}
@@ -486,14 +492,33 @@ const makeLayer = (options: Options = {}) =>
         pipeCommand({ op: "terminate", id }),
       )
 
-      const listPipes = Effect.fn("PersistentPty.listPipes")(function* () {
+      const listPipes = Effect.fn("PersistentPty.listPipes")(function* (recovery?: PipeRecovery) {
+        const timing: { dispatchedAt?: number; repliedAt?: number } = {}
         // A late list is not an empty list: callers use it to adopt commands or delete their output.
-        const response = yield* daemon
-          .requestIfRunning({ op: "list", mode: "pipe" }, { waitForReply: true })
-          .pipe(Effect.mapError(pipeError))
-        if (!response) return []
-        if (response.type !== "processes") return yield* unexpectedPipe(response)
-        return response.processes.map(toPipeInfo)
+        return yield* Effect.gen(function* () {
+          const response = yield* daemon
+            .requestIfRunning({ op: "list", mode: "pipe" }, { waitForReply: true, timing })
+            .pipe(Effect.mapError(pipeError))
+          if (!response) return []
+          if (response.type !== "processes") return yield* unexpectedPipe(response)
+          const pipes = response.processes.map(toPipeInfo)
+          if (recovery) yield* recovery.adopt(pipes)
+          return pipes
+        }).pipe(Effect.onExit((exit) => {
+          if (timing.dispatchedAt === undefined) return Effect.void
+          const totalMs = performance.now() - timing.dispatchedAt
+          const log = totalMs > 5_000 ? Effect.logWarning : Effect.logInfo
+          return log("opencode-pty pipe inventory", {
+            directory: recovery?.directory,
+            workspaceID: recovery?.workspaceID,
+            purpose: recovery ? "recovery" : "list",
+            dispatchToReplyMs: timing.repliedAt === undefined ? undefined : Math.round(timing.repliedAt - timing.dispatchedAt),
+            replyToAdoptionMs: recovery && Exit.isSuccess(exit) && timing.repliedAt !== undefined
+              ? Math.round(performance.now() - timing.repliedAt) : undefined,
+            totalMs: Math.round(totalMs),
+            outcome: Exit.isSuccess(exit) ? "ok" : "failed",
+          })
+        }))
       })
 
       return Service.of({

@@ -190,13 +190,18 @@ export interface DaemonTransport {
   readonly request: (value: object, start?: boolean) => Effect.Effect<WireResponse, DaemonError>
   readonly requestIfRunning: (
     value: object,
-    options?: { readonly waitForReply: boolean },
+    options?: ReadOptions,
   ) => Effect.Effect<WireResponse | undefined, DaemonError>
   /** Waits on its own connection, with no timeout, until the pipe process exits. Never starts the daemon. */
   readonly wait: (id: number) => Effect.Effect<Exited, DaemonError>
   readonly shutdown: Effect.Effect<WireResponse | undefined, DaemonError>
   readonly handoff: Effect.Effect<Handoff | null, DaemonError>
   readonly subscribe: (id: number, input: SubscribeInput) => Effect.Effect<DaemonAttachment, DaemonError>
+}
+
+type ReadOptions = {
+  readonly waitForReply: boolean
+  readonly timing?: { dispatchedAt?: number; repliedAt?: number }
 }
 
 export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport")(function* (
@@ -377,11 +382,8 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
       )
     })
 
-  const attempt = (value: object, shouldStart: boolean, waitForReply: boolean) =>
-    withRegistration(shouldStart, (current) => oneShot(current, value, waitForReply))
-
-  const request = Effect.fnUntraced(function* (value: object, shouldStart = false, waitForReply = false) {
-    const send = () => attempt(value, shouldStart, waitForReply)
+  const request = Effect.fnUntraced(function* (value: object, shouldStart = false, options?: ReadOptions) {
+    const send = () => withRegistration(shouldStart, (current) => oneShot(current, value, options))
     return yield* send().pipe(
       Effect.catch((error) => {
         if (error.kind === "registration") return send()
@@ -394,7 +396,7 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
   })
 
   const requestIfRunning: DaemonTransport["requestIfRunning"] = (value, options) =>
-    request(value, false, options?.waitForReply).pipe(
+    request(value, false, options).pipe(
       Effect.catch((error) => (error.kind === "connect" ? Effect.succeed(undefined) : Effect.fail(error))),
     )
 
@@ -526,7 +528,7 @@ async function openOwner(registration: Registration, ticket: string | undefined,
   }
 }
 
-const oneShot = Effect.fnUntraced(function* (registration: Registration, request: object, waitForReply = false) {
+const oneShot = Effect.fnUntraced(function* (registration: Registration, request: object, options?: ReadOptions) {
   const payload = yield* Effect.try({
     try: () => encode({ token: registration.token, request }),
     catch: (cause) => failure("protocol", cause),
@@ -542,12 +544,16 @@ const oneShot = Effect.fnUntraced(function* (registration: Registration, request
     catch: (cause) => failure("connect", cause),
   })
   const exchange = Effect.acquireUseRelease(
-    waitForReply ? connect.pipe(Effect.interruptible) : connect,
+    options?.waitForReply ? connect.pipe(Effect.interruptible) : connect,
     (socket) =>
       Effect.gen(function* () {
         yield* Effect.try({
           try: () => {
             dispatched = true
+            if (options?.timing) {
+              options.timing.dispatchedAt = performance.now()
+              options.timing.repliedAt = undefined
+            }
             socket.write(payload)
           },
           catch: (cause) => failure("response", cause),
@@ -560,6 +566,7 @@ const oneShot = Effect.fnUntraced(function* (registration: Registration, request
             try {
               const frame = await frames.next()
               if (frame.done) throw new Error("opencode-pty closed without response")
+              if (options?.timing) options.timing.repliedAt = performance.now()
               return frame.value
             } finally {
               signal.removeEventListener("abort", abort)
@@ -576,7 +583,7 @@ const oneShot = Effect.fnUntraced(function* (registration: Registration, request
       }),
     (socket) => Effect.sync(() => socket.destroy()),
   )
-  if (waitForReply) return yield* exchange
+  if (options?.waitForReply) return yield* exchange
   return yield* exchange.pipe(
     Effect.timeoutOrElse({
       duration: Duration.seconds(5),
