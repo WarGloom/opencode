@@ -270,6 +270,8 @@ export function fromPromise(plugin: Plugin) {
           }))
 
         const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromiseWith(runtime)(effect)
+        const moveStoredValue = host.storage.move
+        const subagentRecoveryWork = host.experimental.subagent.recoveryWork
         const sessionHook: { readonly [Name in keyof SessionHooks]: (event: SessionHooks[Name]) => PromiseSessionHooks[Name] } = {
           fork: (event) => event,
           prompt: (event) => event,
@@ -468,6 +470,7 @@ export function fromPromise(plugin: Plugin) {
               cancel: (input) => run(host.experimental.subagent.cancel(input)),
               reconcile: (input) => run(host.experimental.subagent.reconcile(input)),
               ready: (input) => run(host.experimental.subagent.ready(input)),
+              ...(subagentRecoveryWork ? { recoveryWork: () => run(subagentRecoveryWork()) } : {}),
             },
             terminal: {
               read: adaptApiMethod(ExperimentalEndpoints["persistentPty.read"], host.experimental.terminal.read),
@@ -675,6 +678,7 @@ export function fromPromise(plugin: Plugin) {
             get: (key) => run(host.storage.get(key)),
             set: (key, value) => run(host.storage.set(key, value)),
             remove: (key) => run(host.storage.remove(key)),
+            ...(moveStoredValue ? { move: (input) => run(moveStoredValue(input)) } : {}),
             scan: (options) => run(host.storage.scan(options)),
           },
           tool: {

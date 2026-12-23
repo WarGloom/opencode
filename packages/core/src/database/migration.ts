@@ -6,6 +6,7 @@ import type { SqlClient } from "effect/sql"
 import { EffectDrizzleSqlite } from "./drizzle.js"
 import { migrations } from "./migration.gen.js"
 import legacyCredentials from "./migration/20260805200742_import_legacy_credentials.js"
+import omoTaskArchiveCleanup from "./migration/20261223120000_omo_task_archive_cleanup.js"
 import schema from "./schema.gen.js"
 import { Global } from "@opencode/util/global"
 
@@ -54,6 +55,7 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
       Effect.gen(function* () {
         yield* schema.up(tx)
         if (options.legacyCredentials) yield* execute(legacyCredentials, tx)
+        yield* execute(omoTaskArchiveCleanup, tx)
         yield* tx.run(
           sql`CREATE TABLE ${sql.identifier("migration")} (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`,
         )

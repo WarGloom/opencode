@@ -4,6 +4,7 @@ import type {
   AcceptSkillsInput,
   Receipt,
   ReconcileInput,
+  RecoveryWork,
   RunRef,
   StartInput,
   SteerInput,
@@ -13,6 +14,7 @@ import type {
   WaitResult,
 } from "@opencode/plugin/subagent"
 import type { SessionMessage } from "@opencode/schema/session-message"
+import type { Location } from "@opencode/schema/location"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
@@ -36,6 +38,7 @@ export interface Interface {
   readonly start: (pluginID: string, input: StartInput) => Effect.Effect<Receipt, unknown>
   readonly steer: (pluginID: string, input: SteerInput) => Effect.Effect<SteerResult, unknown>
   readonly ready: (pluginID: string, input: { readonly run: RunRef }) => Effect.Effect<Receipt, unknown>
+  readonly recoveryWork: (pluginID: string, owns: (location: Location.Ref) => boolean) => Effect.Effect<RecoveryWork>
   readonly get: (pluginID: string, input: Target) => Effect.Effect<Receipt | undefined, unknown>
   readonly wait: (pluginID: string, input: WaitInput) => Effect.Effect<WaitResult, unknown>
   readonly cancel: (pluginID: string, input: Target) => Effect.Effect<Receipt, unknown>
@@ -359,6 +362,26 @@ export const make = Effect.gen(function* () {
     start,
     steer,
     ready,
+    recoveryWork: (pluginID: string, owns: (location: Location.Ref) => boolean) => Effect.gen(function* () {
+      const active = (yield* admissions.list(pluginID, { scope: "recovery" })).flatMap((entry) =>
+        !terminal(entry.status) && entry.generation !== undefined
+          ? [{ childSessionID: entry.childSessionID, generation: entry.generation }]
+          : [],
+      )
+      const reports: RunRef[] = []
+      for (const job of yield* jobs.pendingBackground) {
+        const recovery = job.recovery
+        if (job.status === "running" || recovery.kind !== "subagent" ||
+          recovery.pluginID !== pluginID || recovery.generation === undefined) continue
+        const parent = yield* sessions.get(recovery.parentSessionID).pipe(
+          Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)),
+        )
+        if (parent && owns(parent.location)) {
+          reports.push({ childSessionID: recovery.childSessionID, generation: recovery.generation })
+        }
+      }
+      return { active, reports }
+    }),
     wait,
     cancel,
     get: (pluginID: string, target: Target) =>
