@@ -133,12 +133,12 @@ const until = (check: () => boolean) =>
   })
 
 describe("shell commands across a graceful restart", () => {
-  for (const finished of [false, true])
+  for (const scenario of ["running", "finished", "late daemon reply", "reply after Location deadline"] as const) {
     it.live(
-      `settles a foreground call ${finished ? "whose command finished during the restart" : "whose command still runs"} and resumes its session`,
+      `settles a foreground call across a restart (${scenario})`,
       () =>
         Effect.gen(function* () {
-          const { daemon, llm, project, server } = yield* world
+          const { daemon, llm, project, server, shellSpawns } = yield* world
           // The turn's first request runs the command; anything else (a title, the resumed turn) just answers.
           let turns = 0
           yield* llm.serve((request) =>
@@ -170,7 +170,7 @@ describe("shell commands across a graceful restart", () => {
           expect(command.lifecycle.status).toBe("running")
           expect(daemon.ops).not.toContain("signal")
           expect(turns).toBe(1)
-          if (finished) {
+          if (scenario === "finished") {
             daemon.output(command.id, "finished output\n")
             daemon.exit(command.id, 0)
           }
@@ -178,12 +178,36 @@ describe("shell commands across a graceful restart", () => {
           // Server 2 takes the command back, settles the call and resumes the turn.
           const second = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
-          const two = yield* server(second)
+          const pastDeadline = scenario === "reply after Location deadline"
+          const two = yield* server(second).pipe(
+            Effect.provideService(Shell.RecoveryWait, pastDeadline ? "100 millis" : "60 seconds"),
+          )
           const resumed = Context.get(two, Session.Service)
-          yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+          const restart = Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+          if (scenario === "late daemon reply" || pastDeadline) {
+            const lists = () => daemon.requests.filter((request) => request.op === "list" && request.mode === "pipe")
+            const before = lists().length
+            const reply = Promise.withResolvers<void>()
+            daemon.holdList.until = reply.promise
+            const recovery = yield* restart.pipe(Effect.forkChild({ startImmediately: true }))
+            // The application runs Location initialization on its live clock, beyond the test fiber's clock.
+            yield* until(() => lists().length > before).pipe(
+              Effect.andThen(pastDeadline ? Fiber.join(recovery) : Effect.sleep("6 seconds")),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  daemon.holdList.until = undefined
+                  reply.resolve()
+                }),
+              ),
+            )
+            yield* Fiber.join(recovery)
+            expect(command.lifecycle.status).toBe("running")
+          } else {
+            yield* restart
+          }
           yield* until(() => turns >= 2)
           const shellID = String(command.pipe?.metadata.id)
-          expect(yield* shellCall(resumed, session.id)).toMatchObject([
+          if (!pastDeadline) expect(yield* shellCall(resumed, session.id)).toMatchObject([
             {
               id: "call-restart",
               state: {
@@ -198,10 +222,11 @@ describe("shell commands across a graceful restart", () => {
               },
             },
           ])
-          if (!finished) {
+          if (scenario !== "finished") {
             // The resumed turn ends while the command still runs; its completion wakes the session again.
             yield* resumed.wait(session.id)
             expect(turns).toBe(2)
+            daemon.output(command.id, "finished output\n")
             daemon.exit(command.id, 0)
             yield* until(() => turns >= 3)
           }
@@ -210,11 +235,15 @@ describe("shell commands across a graceful restart", () => {
             messages.filter((message) => message.type === "synthetic" && message.metadata?.source === "shell"),
           )
           while ((yield* notices).length === 0) yield* Effect.sleep(5)
-          expect((yield* notices)[0]).toMatchObject({ metadata: { shellID, state: "completed" } })
-          if (finished) expect((yield* notices)[0]).toMatchObject({ text: expect.stringContaining("finished output") })
           yield* resumed.wait(session.id)
+          expect(yield* notices).toMatchObject([
+            { metadata: { shellID, state: "completed" }, text: expect.stringContaining("finished output") },
+          ])
+          expect(daemon.processes.map((item) => item.id)).toEqual([command.id])
+          expect(shellSpawns()).toEqual([])
         }),
     )
+  }
 
   // Without a handoff nothing takes the commands over: the shutdown stops them, while the daemon is still reachable.
   for (const starting of [false, true])

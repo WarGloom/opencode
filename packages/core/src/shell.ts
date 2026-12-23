@@ -55,6 +55,10 @@ export const RETENTION = Duration.days(7)
 export const DIRECTORY = "shell"
 const SPAN_COMMAND_LIMIT = 200
 const STOP_GRACE = Duration.seconds(3)
+const RECOVERY_WAIT = Duration.seconds(60)
+export const RecoveryWait = Context.Reference<Duration.Input>("@opencode/Shell/RecoveryWait", {
+  defaultValue: () => RECOVERY_WAIT,
+})
 
 export const StopGrace = Context.Reference<Duration.Input>("@opencode/Shell/StopGrace", {
   defaultValue: () => STOP_GRACE,
@@ -197,6 +201,8 @@ export interface Interface {
   readonly stop: (id: Shell.ID, reason: StopReason) => Effect.Effect<Shell.Info, NotFoundError>
   // The daemon command a tool call started, while it is known here (including one taken back after a restart).
   readonly byToolCall: (call: ToolCall) => Effect.Effect<Shell.Info | undefined>
+  /** Present only while this Location still awaits the daemon's inventory. */
+  readonly pendingRecovery?: () => Effect.Effect<void> | undefined
   readonly output: (id: Shell.ID, input?: Shell.OutputInput) => Effect.Effect<Shell.Output, NotFoundError>
   readonly remove: (id: Shell.ID) => Effect.Effect<void, NotFoundError>
   // Clears a retained shell, so the exited cap may evict it now that its call has read the result.
@@ -234,9 +240,15 @@ export const cleanup = Effect.fn("Shell.cleanup")(function* () {
     { concurrency: 8 },
   )
   // Never starts the daemon. A running command keeps its file; a finished one whose file expired is forgotten below.
-  const processes = new Map(
-    (yield* pty.listPipes().pipe(Effect.orElseSucceed(() => []))).map((process) => [process.outputPath, process]),
+  const pipes = yield* pty.listPipes().pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("skipping shell output cleanup: could not list daemon commands", { error: error.message }).pipe(
+        Effect.as(undefined),
+      ),
+    ),
   )
+  if (!pipes) return
+  const processes = new Map(pipes.map((process) => [process.outputPath, process]))
   yield* FileRetention.cleanup(
     fs,
     files.flat().filter((file) => processes.get(file)?.lifecycle.status !== "running"),
@@ -271,6 +283,7 @@ const cleanupNode = makeGlobalNode({
 })
 
 interface Runs<E, Extra = {}> {
+  readonly pendingRecovery?: Interface["pendingRecovery"]
   readonly get: (id: Shell.ID) => Run | undefined
   readonly list: () => Run[]
   readonly create: (input: RunCreateInput & Extra) => Effect.Effect<Info, E>
@@ -521,6 +534,7 @@ const makeRunPool = <E, Extra = {}>(options: {
   const adopt = Effect.fnUntraced(function* (
     items: ReadonlyArray<{ readonly pipe: PersistentPty.PipeInfo; readonly process: CommandProcess }>,
     outputDir: string,
+    startedHere: ReadonlySet<Shell.ID>,
   ) {
     const finished: Run[] = []
     for (const item of items) {
@@ -531,6 +545,7 @@ const makeRunPool = <E, Extra = {}>(options: {
         stored.location.directory !== options.location.directory ||
         stored.location.workspaceID !== options.location.workspaceID ||
         path.dirname(pipe.outputPath) !== outputDir ||
+        startedHere.has(stored.id) ||
         runs.has(stored.id)
       )
         continue
@@ -609,9 +624,10 @@ export const daemonNode = makeGlobalNode({
       const scope = yield* Effect.scope
       const context = yield* Effect.context()
       const global = yield* Global.Service
+      const recoveryWait = yield* RecoveryWait
       const places = new Map<
         string,
-        { runs: Runs<PersistentPty.UnavailableError | PersistentPty.RequestError>; recovered: Deferred.Deferred<void> }
+        { runs: Runs<PersistentPty.UnavailableError | PersistentPty.RequestError>; ready: Deferred.Deferred<void> }
       >()
       // Fibers run with the server's context in its scope, so a Location closing never interrupts them.
       const fork = (effect: Effect.Effect<void>) =>
@@ -649,17 +665,21 @@ export const daemonNode = makeGlobalNode({
         const key = `${location.directory}\0${location.workspaceID ?? ""}`
         const existing = places.get(key)
         if (existing) {
-          yield* Deferred.await(existing.recovered)
+          yield* Deferred.await(existing.ready).pipe(Effect.interruptible)
           return existing.runs
         }
+        const recovered = Deferred.makeUnsafe<void>()
+        // A late list can include a command whose create reply has not arrived yet.
+        const startedHere = new Set<Shell.ID>()
         const placed = makeRunPool({
           location,
           bus,
           fork,
           persistent: true,
           lost: "Command was killed: the process daemon stopped",
-          start: (input) =>
-            pty
+          start: (input) => {
+            if (!Deferred.isDoneUnsafe(recovered)) startedHere.add(input.info.id)
+            return pty
               .createPipe({
                 program: input.info.shell,
                 args: input.args,
@@ -669,13 +689,19 @@ export const daemonNode = makeGlobalNode({
                 outputPath: input.outputPath,
                 metadata: input.metadata,
               })
-              .pipe(Effect.map(wrapPipe)),
+              .pipe(Effect.map(wrapPipe))
+          },
         })
-        const entry = { runs: placed.runs, recovered: Deferred.makeUnsafe<void>() }
-        places.set(key, entry)
+        const entry = {
+          runs: {
+            ...placed.runs,
+            pendingRecovery: () => Deferred.isDoneUnsafe(recovered) ? undefined : Deferred.await(recovered),
+          },
+          ready: Deferred.makeUnsafe<void>(),
+        }
         const outputDir = path.join(global.data, DIRECTORY, location.project.id)
-        // Uninterruptible: the entry is shared, so a caller's interrupt must not leave it half recovered.
-        yield* pty.listPipes().pipe(
+        // Recovery belongs to the server, not to the first caller waiting for this Location.
+        const recover = pty.listPipes().pipe(
           Effect.catch((error) =>
             Effect.logWarning("failed to list shell commands to recover", { error: error.message }).pipe(Effect.as([])),
           ),
@@ -683,12 +709,30 @@ export const daemonNode = makeGlobalNode({
             placed.adopt(
               pipes.map((pipe) => ({ pipe, process: wrapPipe(pipe) })),
               outputDir,
+              startedHere,
             ),
           ),
-          Effect.ensuring(Deferred.succeed(entry.recovered, undefined)),
+          Effect.onExit((exit) => Deferred.done(recovered, exit)),
+          Effect.ensuring(Effect.sync(() => startedHere.clear())),
+        )
+        const wait = Deferred.await(recovered).pipe(
+          Effect.timeoutOrElse({
+            duration: recoveryWait,
+            orElse: () =>
+              Effect.logWarning("continuing before shell recovery completes: opencode-pty inventory is still pending", {
+                directory: location.directory,
+                workspaceID: location.workspaceID,
+              }),
+          }),
+          Effect.onExit((exit) => Deferred.done(entry.ready, exit)),
+        )
+        yield* Effect.sync(() => places.set(key, entry)).pipe(
+          Effect.andThen(fork(recover)),
+          Effect.andThen(fork(wait)),
           Effect.uninterruptible,
         )
-        return placed.runs
+        yield* Deferred.await(entry.ready).pipe(Effect.interruptible)
+        return entry.runs
       })
 
       return Daemon.of({
@@ -1018,6 +1062,7 @@ const layer = () =>
           ),
         ),
         get,
+        pendingRecovery: daemonRuns?.pendingRecovery,
         wait,
         result,
         timeout: Effect.fn("Shell.timeout")((id: Shell.ID, duration: number) =>
