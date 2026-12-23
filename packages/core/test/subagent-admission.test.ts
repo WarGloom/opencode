@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Deferred, Effect } from "effect"
+import { Deferred, Effect, Layer } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
@@ -15,7 +15,9 @@ import { Job } from "@opencode/core/job"
 import { Command } from "@opencode/core/command"
 import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
 import { testEffect } from "./lib/effect"
-import { PluginTestLayer } from "./plugin/fixture"
+import { KV } from "@opencode/core/kv"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { makePluginTestLayer, PluginTestLayer } from "./plugin/fixture"
 
 const it = testEffect(PluginTestLayer)
 
@@ -132,3 +134,49 @@ it.effect("admits a primary target only for an authenticated command subtask", (
     expect(prepared.status).toBe("prepared")
   }),
 )
+
+for (const scope of ["startup", "parent"] as const) {
+  const reads: string[] = []
+  const counted = KV.node.mapLayer((base) => Layer.effect(KV.Service, Effect.gen(function* () {
+    const kv = yield* KV.Service
+    return {
+      ...kv,
+      get: (key, options) => kv.get(key, options).pipe(Effect.tap(() => Effect.sync(() => { reads.push(key) }))),
+      scan: (options) => kv.scan(options).pipe(Effect.tap((page) => Effect.sync(() => {
+        reads.push(...page.entries.map((entry) => entry.key))
+      }))),
+    }
+  })).pipe(Layer.provide(base)))
+  testEffect(makePluginTestLayer(undefined, undefined, [KV.node.replace(counted)])).effect(
+    'reads only relevant admission payloads during ' + scope + ' recovery',
+    () => Effect.gen(function* () {
+      const { host, input } = yield* fixture
+      const store = yield* SubagentAdmissionStore.Service
+      const inbox = yield* SessionInbox.Service
+      const pluginID = "admission-owner"
+      yield* host.experimental.subagent.prepare(input)
+      const prepared = yield* store.get(pluginID, input.admissionID)
+      if (prepared === undefined) return yield* Effect.die("missing prepared admission")
+      const unrelated = { ...prepared, parentSessionID: Session.ID.create(), admissionID: "unrelated" }
+      yield* store.put(unrelated)
+      yield* Effect.forEach(Array.from({ length: 150 }, (_, i) => i), (i) => store.put({
+        ...prepared,
+        admissionID: 'finished-' + i,
+        status: "completed",
+      }), { discard: true })
+      const unresolved = { ...prepared, admissionID: "unresolved", status: "cancelled" as const }
+      const unresolvedKey = SubagentAdmissionStore.key(pluginID, unresolved.admissionID)
+      yield* inbox.prepareChild({ sessionID: unresolved.parentSessionID, admissionID: unresolvedKey, childSessionID: unresolved.childSessionID })
+      yield* store.put(unresolved)
+      const options = { scope: "recovery" as const, ...(scope === "parent" ? { parentSessionID: input.parentSessionID } : {}) }
+      reads.length = 0
+      const receipts = yield* host.experimental.subagent.reconcile(options)
+      const expected = [input.admissionID, unresolved.admissionID, ...(scope === "startup" ? [unrelated.admissionID] : [])].sort()
+      expect(reads.toSorted()).toEqual(expected.map((id) => SubagentAdmissionStore.key(pluginID, id)).sort())
+      expect(receipts.map((receipt) => receipt.admissionID).sort()).toEqual(expected)
+      reads.length = 0
+      yield* host.experimental.subagent.reconcile(options)
+      expect(reads).not.toContain(unresolvedKey)
+    }),
+  )
+}

@@ -1095,11 +1095,7 @@ export const layer = (options?: Options) =>
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
           yield* transferWakeOnRestart()
-          const owned = new Set(
-            (yield* admissions.list())
-              .filter((entry) => entry.status === "accepted" || entry.status === "running")
-              .map((entry) => entry.childSessionID),
-          )
+          const owned = yield* admissions.resumableChildren
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
           // Cancelled unsettled subagent children stop for good: their claim and doorbell are abandoned

@@ -184,7 +184,10 @@ export const SessionChildPreparationTable = sqliteTable(
       .notNull()
       .$default(() => Date.now()),
   },
-  (table) => [index("session_child_preparation_session_status_idx").on(table.session_id, table.status)],
+  (table) => [
+    index("session_child_preparation_session_status_idx").on(table.session_id, table.status),
+    index("session_child_preparation_unresolved_idx").on(table.admission_id).where(sql`status = 'prepared'`),
+  ],
 )
 
 export const InstructionEntryTable = sqliteTable(

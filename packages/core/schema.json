@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "1fac3e08-2975-4cca-8732-156a2dde94cb",
-  "prevIds": ["84cdee43-fdf1-4e5d-a919-5e126244029f"],
+  "id": "25d0c388-2a21-4e2e-a7b8-fc24d813fa3a",
+  "prevIds": ["1fac3e08-2975-4cca-8732-156a2dde94cb"],
   "ddl": [
     {
       "name": "account_state",
@@ -3631,6 +3631,72 @@
     {
       "columns": [
         {
+          "value": "json_extract(value, '$.status')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        },
+        {
+          "value": "json_extract(value, '$.childSessionID')",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_status_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(value, '$.parentSessionID')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        },
+        {
+          "value": "json_extract(value, '$.status')",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_parent_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(value, '$.childSessionID')",
+          "isExpression": true
+        },
+        {
+          "value": "json_extract(value, '$.generation')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_child_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
           "value": "key",
           "isExpression": false
         }
@@ -3797,6 +3863,20 @@
       "where": null,
       "origin": "manual",
       "name": "session_child_preparation_session_status_idx",
+      "entityType": "indexes",
+      "table": "session_child_preparation"
+    },
+    {
+      "columns": [
+        {
+          "value": "admission_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "status = 'prepared'",
+      "origin": "manual",
+      "name": "session_child_preparation_unresolved_idx",
       "entityType": "indexes",
       "table": "session_child_preparation"
     },

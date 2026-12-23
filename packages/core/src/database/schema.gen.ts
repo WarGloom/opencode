@@ -467,6 +467,15 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       yield* tx.run(`CREATE INDEX \`job_session_idx\` ON \`job\` (\`session_id\`);`)
       yield* tx.run(`CREATE INDEX \`job_child_session_idx\` ON \`job\` (\`child_session_id\`);`)
       yield* tx.run(`CREATE INDEX \`job_id_idx\` ON \`job\` (\`id\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`kv_native_admission_status_idx\` ON \`kv\` (json_extract(value, '$.status'),\`key\`,json_extract(value, '$.childSessionID')) WHERE key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`kv_native_admission_parent_idx\` ON \`kv\` (json_extract(value, '$.parentSessionID'),\`key\`,json_extract(value, '$.status')) WHERE key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`kv_native_admission_child_idx\` ON \`kv\` (json_extract(value, '$.childSessionID'),json_extract(value, '$.generation'),\`key\`) WHERE key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value);`,
+      )
       yield* tx.run(`CREATE UNIQUE INDEX \`machine_key_idx\` ON \`machine\` (\`key\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX \`permission_project_action_resource_idx\` ON \`permission\` (\`project_id\`,\`action\`,\`resource\`);`,
@@ -482,6 +491,9 @@ const schema: Omit<DatabaseMigration.Imperative, "id"> = {
       yield* tx.run(`CREATE INDEX \`session_asset_blob_idx\` ON \`session_asset\` (\`blob_id\`);`)
       yield* tx.run(
         `CREATE INDEX \`session_child_preparation_session_status_idx\` ON \`session_child_preparation\` (\`session_id\`,\`status\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`session_child_preparation_unresolved_idx\` ON \`session_child_preparation\` (\`admission_id\`) WHERE status = 'prepared';`,
       )
       yield* tx.run(
         `CREATE INDEX \`session_inbox_session_delivery_seq_idx\` ON \`session_inbox\` (\`session_id\`,\`delivery\`,\`enqueued_seq\`);`,

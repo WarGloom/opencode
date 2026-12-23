@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, lte } from "drizzle-orm"
+import { and, asc, desc, eq, gt, lte, sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { setImmediate } from "node:timers/promises"
 import type { Database } from "../database/database.js"
@@ -66,10 +66,19 @@ const scan = Effect.fnUntraced(function* (db: DB, sessionID: SessionSchema.ID, p
   const added: Entry[] = []
   const session = eq(SessionMessageTable.session_id, sessionID)
   const synthetic = eq(SessionMessageTable.type, "synthetic")
+  // A bounded seq range can otherwise make SQLite choose the index that omits type.
   while (true) {
     const rows = yield* db
-      .select()
-      .from(SessionMessageTable)
+      .select({
+        id: sql`${SessionMessageTable.id}`.mapWith(SessionMessageTable.id),
+        session_id: sql`${SessionMessageTable.session_id}`.mapWith(SessionMessageTable.session_id),
+        seq: sql`${SessionMessageTable.seq}`.mapWith(SessionMessageTable.seq),
+        type: sql`${SessionMessageTable.type}`.mapWith(SessionMessageTable.type),
+        time_created: sql`${SessionMessageTable.time_created}`.mapWith(SessionMessageTable.time_created),
+        time_updated: sql`${SessionMessageTable.time_updated}`.mapWith(SessionMessageTable.time_updated),
+        data: sql`${SessionMessageTable.data}`.mapWith(SessionMessageTable.data),
+      })
+      .from(sql`${SessionMessageTable} indexed by session_message_session_type_seq_idx`)
       .where(
         and(
           session,
