@@ -373,20 +373,23 @@ const layer = Layer.effect(
                     OR s.id IN (SELECT session_id FROM ${JobTable})
                     OR s.id IN (SELECT child_session_id FROM ${JobTable}))
               `)
+              const ids = rows.map((row) => row.id)
+              if (ids.length === 0) return ids
+              // Both writes affect only Sessions selected above. Reuse those IDs within this transaction
+              // instead of walking the tree again for each write.
+              const abandoned = sql`SELECT value FROM json_each(${JSON.stringify(ids)})`
               yield* db.run(sql`
-                ${tree}
                 UPDATE ${SessionTable}
                 SET time_suspended = NULL, resume_attempts = 0, doorbell = 0, time_updated = time_updated
-                WHERE id IN (SELECT id FROM dead_tree)
+                WHERE id IN (${abandoned})
                   AND (time_suspended IS NOT NULL OR resume_attempts <> 0 OR doorbell = 1)
               `)
               yield* db.run(sql`
-                ${tree}
                 DELETE FROM ${JobTable}
                 WHERE status = 'running'
-                  AND (session_id IN (SELECT id FROM dead_tree) OR child_session_id IN (SELECT id FROM dead_tree))
+                  AND (session_id IN (${abandoned}) OR child_session_id IN (${abandoned}))
               `)
-              return rows.map((row) => row.id)
+              return ids
             }),
           )
           .pipe(Effect.orDie),
