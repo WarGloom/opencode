@@ -10,8 +10,12 @@ import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
+import { CodeModeJob } from "@opencode/core/codemode/job"
+import { Tool } from "@opencode/core/tool"
+import { ToolOutput } from "@opencode/core/tool-output"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
+import { SubagentAdmission } from "@opencode/core/session/subagent-admission"
 import { SubagentAdmissionRun } from "@opencode/core/session/subagent-admission-run"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -29,6 +33,7 @@ import { Database } from "@opencode/core/database/database"
 import { SessionStore } from "@opencode/core/session/store"
 import { Provider } from "@opencode/core/provider"
 import { Permission } from "@opencode/core/permission"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { Event } from "@opencode/schema/job"
 import { Skill } from "@opencode/schema/skill"
@@ -37,7 +42,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
-import { admissionFixture, admissionFixtureWithConfig, admissionTests } from "./fixture/subagent-admission"
+import { admissionFixture, admissionFixtureWithConfig, admissionTests, runningAdmission } from "./fixture/subagent-admission"
 
 const it = admissionTests
 
@@ -65,6 +70,275 @@ const restartOwnership = Effect.fnUntraced(function* (llm: TestLLM.TestInterface
 })
 
 describe("subagent admission lifecycle", () => {
+  it.live("does not let a replaced host loop block the next plugin follow-up", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent, llm } = yield* admissionFixture
+      const subagent = host.experimental.subagent
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const child = yield* sessions.create({ parentID: parent.id, agent: input.agent, model: input.model })
+      const descendant = yield* sessions.create({ parentID: child.id, agent: input.agent, model: input.model })
+      const blocker = yield* sessions.prompt({ sessionID: descendant.id, text: "Pending descendant", resume: false })
+      const locations = yield* LocationServiceMap.Service
+      const hookEntered = yield* Deferred.make<void>()
+      const leaveHook = yield* Deferred.make<void>()
+      yield* PluginHooks.Service.use((hooks) => hooks.register("session", "prompt", (event) =>
+        event.sessionID === child.id && event.prompt.text === "First follow-up"
+          ? Deferred.succeed(hookEntered, undefined).pipe(Effect.andThen(Deferred.await(leaveHook)))
+          : Effect.void,
+      )).pipe(Effect.provide(locations.get(parent.location)))
+
+      const gate = yield* llm.gate()
+      const returnHostResume = yield* Deferred.make<void>()
+      const hostIdle = yield* Deferred.make<void>()
+      const resume = sessions.resume
+      let hostResume = true
+      const resumeSpy = spyOn(sessions, "resume").mockImplementation((sessionID) => {
+        if (sessionID !== child.id || !hostResume) return resume(sessionID)
+        hostResume = false
+        return resume(sessionID).pipe(
+          Effect.tap(() => Deferred.succeed(hostIdle, undefined).pipe(Effect.andThen(Deferred.await(returnHostResume)))),
+        )
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => resumeSpy.mockRestore()))
+      const subagents = yield* SubagentJob.Service
+      const jobs = yield* Job.Service
+      const old = yield* subagents.start({
+        kind: "subagent", childSessionID: child.id, parentSessionID: parent.id, agent: input.agent, description: "Host run",
+      })
+      yield* gate.started.pipe(Effect.timeout("5 seconds"))
+      const oldDone = yield* jobs.wait({ id: child.id, generation: old.generation }).pipe(Effect.forkChild({ startImmediately: true }))
+      const prepare = (admissionID: string) => subagent.prepare({ ...input, admissionID, target: { kind: "existing", sessionID: child.id } })
+      const start = (admissionID: string, text: string) => subagent.start({
+        admissionID, prompt: { text }, delivery: "steer", mode: "background", completion: "parent",
+      })
+      yield* prepare("first-follow-up")
+      yield* prepare("second-follow-up")
+      const first = yield* start("first-follow-up", "First follow-up").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* gate.release
+      yield* Deferred.await(hostIdle).pipe(Effect.timeout("5 seconds"))
+      expect(yield* jobs.pendingHold(child.id, old.generation)).toBeDefined()
+      yield* Deferred.succeed(leaveHook, undefined)
+      const launched = yield* Fiber.join(first).pipe(Effect.timeout("5 seconds"))
+      if (!launched.run) throw new Error("Missing follow-up run")
+      yield* sessions.wait(child.id)
+      yield* Deferred.succeed(returnHostResume, undefined)
+      yield* Fiber.join(oldDone).pipe(Effect.timeout("5 seconds"))
+
+      const second = yield* start("second-follow-up", "Second follow-up").pipe(Effect.timeout("3 seconds"))
+      expect(second.run).toEqual(launched.run)
+      yield* sessions.cancelInbox({ sessionID: descendant.id, inboxID: blocker.id })
+      expect((yield* subagent.wait({ run: launched.run }).pipe(Effect.timeout("5 seconds"))).receipt.status).toBe("completed")
+      expect((yield* subagent.get({ admissionID: second.admissionID }))?.status).toBe("completed")
+      expect((yield* sessions.context(child.id)).filter((item) => item.type === "user").map((item) => item.text))
+        .toEqual(["First follow-up", "Second follow-up"])
+    }),
+  )
+
+  for (const completion of ["parent", "none"] as const) it.live(
+    `admits a plugin follow-up while a finished child holds for a background script (${completion})`, () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent, llm, bus } = yield* admissionFixtureWithConfig({ full_codemode: true })
+      const subagent = host.experimental.subagent
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const first = yield* subagent.prepare({ ...input, admissionID: "initial", target: { kind: "create" } })
+      const completed = yield* subagent.start({
+        admissionID: first.admissionID, prompt: { text: "Initial assignment" }, delivery: "queue", mode: "foreground", completion: "none",
+      })
+      expect(completed.status).toBe("completed")
+      const child = first.childSessionID
+      const release = yield* Deferred.make<void>()
+      const started = yield* Deferred.make<void>()
+      const locations = yield* LocationServiceMap.Service
+      const jobs = yield* Job.Service
+      yield* Tool.Service.use((tools) => tools.transform((editor) => editor.add({
+        name: "wait_for_release",
+        description: "Wait for the test to release the script",
+        input: Schema.Struct({}),
+        execute: () => Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)), Effect.as({ content: "background script result" }),
+        ),
+      }))).pipe(Effect.provide(locations.get(parent.location)))
+      yield* llm.push(TestLLM.toolCall("execute-held", "execute", {
+        code: "return await tools.wait_for_release({})", background: true,
+      }), TestLLM.text("Answer before follow-up", "held"))
+      const output = yield* ToolOutput.Service.pipe(Effect.provide(locations.get(parent.location)))
+      const earlier = "cm_earlier_background_script"
+      yield* CodeModeJob.resume({
+        jobs, notices: sessions, output, scope: yield* Effect.scope, sessionID: child, worker: false,
+        closed: Effect.succeed(false), started: Effect.void,
+        execute: Effect.succeed({ content: [{ type: "text", text: "Earlier background result" }] }),
+        background: {
+          id: earlier, status: "running", notificationID: CodeModeJob.noticeID(earlier),
+          recovery: { kind: "codemode", sessionID: child, jobID: earlier },
+        },
+      })
+      yield* Deferred.await(started).pipe(Effect.timeout("5 seconds"))
+      yield* sessions.wait(child)
+      const pending = yield* jobs.pendingBackground
+      const held = pending.find((job) => job.id === child)
+      const script = pending.find((job) => job.recovery.kind === "codemode" && job.recovery.sessionID === child)
+      if (!held || !script) throw new Error("Expected a host-held child job and its running script")
+      expect(held).toMatchObject({ status: "running", recovery: { kind: "subagent" } })
+      expect(held.recovery).not.toHaveProperty("pluginID")
+      expect(script.status).toBe("running")
+      expect((yield* sessions.get(child)).outcome).toBe("succeeded")
+
+      const second = yield* subagent.prepare({ ...input, admissionID: "after-held", target: { kind: "existing", sessionID: child } })
+      const start = {
+        admissionID: second.admissionID, prompt: { text: "Plugin follow-up" }, delivery: "steer", mode: "background", completion,
+      } as const
+      const gate = yield* llm.gate()
+      yield* Effect.addFinalizer(() => gate.release)
+      yield* sessions.prompt({ sessionID: child, text: "An independent wake" })
+      yield* gate.started.pipe(Effect.timeout("5 seconds"))
+      expect(yield* subagent.start(start).pipe(Effect.flip)).toMatchObject({ reason: "Active generation owner or completion differs" })
+      yield* gate.release
+      yield* sessions.wait(child)
+
+      const notices: { id: SessionMessage.ID; text: string }[] = []
+      const reported = yield* Deferred.make<void>()
+      const unsubscribe = yield* bus.listen((event) => {
+        if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
+        const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
+        if (data.item.type !== "synthetic" || data.item.payload.metadata?.childID !== child) return Effect.void
+        notices.push({ id: data.inboxID, text: data.item.payload.text })
+        return notices.length === (completion === "parent" ? 2 : 1)
+          ? Deferred.succeed(reported, undefined).pipe(Effect.asVoid) : Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsubscribe)
+      const followUp = yield* subagent.start(start)
+      if (!followUp.run) throw new Error("Missing follow-up run")
+      expect(followUp.status).toBe("running")
+      yield* sessions.wait(child)
+      expect(yield* sessions.context(child)).toContainEqual(expect.objectContaining({ type: "user", text: "Plugin follow-up" }))
+      expect(yield* jobs.get(script.id)).toMatchObject({ status: "running" })
+
+      const notificationID = SessionMessage.ID.make(`msg_subagent_${followUp.run.generation}`)
+      const acknowledged = yield* jobs.acknowledged(child)
+      if (!acknowledged) throw new Error("Missing follow-up acknowledgement")
+      yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
+      yield* Deferred.await(acknowledged).pipe(Effect.timeout("5 seconds"))
+      expect((yield* subagent.wait({ run: followUp.run })).receipt).toMatchObject({
+        status: "completed", output: expect.stringContaining("Review complete"),
+      })
+      yield* sessions.wait(child)
+      expect(yield* sessions.context(child)).toContainEqual(expect.objectContaining({
+        type: "synthetic", id: script.notificationID, text: expect.stringContaining("background script result"),
+      }))
+      expect(notices).toEqual([
+        { id: held.notificationID, text: expect.stringContaining("Answer before follow-up") },
+        ...(completion === "parent" ? [{ id: notificationID, text: expect.stringContaining('state="completed"') }] : []),
+      ])
+      if (completion === "parent") expect(notices[1]?.text).not.toContain("Answer before follow-up")
+    }),
+  )
+
+  it.live("rejects starts with a different plugin owner or completion on a running generation", () =>
+    Effect.gen(function* () {
+      const { input, parent, run, gate } = yield* runningAdmission
+      yield* Effect.addFinalizer(() => gate.release)
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const admission = yield* SubagentAdmission.Service
+        const runs = yield* SubagentAdmissionRun.Service
+        for (const [pluginID, completion] of [["other-plugin", "parent"], ["lifetime-owner", "none"]] as const) {
+          const prepared = yield* admission.prepare(pluginID, {
+            ...input, admissionID: "conflicting-follow-up", target: { kind: "existing", sessionID: run.childSessionID },
+          })
+          expect(yield* runs.start(pluginID, {
+            admissionID: prepared.admissionID, prompt: { text: "Do not admit" }, delivery: "steer", mode: "background", completion,
+          }).pipe(Effect.flip)).toMatchObject({ reason: "Active generation owner or completion differs" })
+        }
+      }).pipe(Effect.provide(locations.get(parent.location)))
+    }),
+  )
+
+  it.live("cancels unread handoff input when the replacement job is cancelled before registration", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent } = yield* admissionFixture
+      const subagent = host.experimental.subagent
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const child = yield* sessions.create({ parentID: parent.id, agent: input.agent, model: input.model })
+      const descendant = yield* sessions.create({ parentID: child.id, agent: input.agent, model: input.model })
+      yield* sessions.prompt({ sessionID: descendant.id, text: "Pending descendant", resume: false })
+      yield* sessions.prompt({ sessionID: child.id, text: "Create a held report" })
+      yield* sessions.wait(child.id)
+      const prepared = yield* subagent.prepare({ ...input, admissionID: "cancel-handoff", target: { kind: "existing", sessionID: child.id } })
+      const jobs = yield* Job.Service
+      const scope = yield* Effect.scope
+      const marked = yield* Deferred.make<void>()
+      const startJob = jobs.start
+      const spy = spyOn(jobs, "start").mockImplementation((request) => {
+        if (request.id !== child.id || request.recovery?.kind !== "subagent" || !request.recovery.pluginID)
+          return startJob(request)
+        return startJob({ ...request, cancel: Deferred.succeed(marked, undefined).pipe(
+          Effect.andThen(request.cancel ?? Effect.void),
+        ) }).pipe(Effect.tap((job) =>
+          jobs.cancel(job.id, job.generation).pipe(
+            Effect.forkIn(scope, { startImmediately: true }), Effect.andThen(Deferred.await(marked)),
+          ),
+        ))
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const started = yield* subagent.start({
+        admissionID: prepared.admissionID, prompt: { text: "Must not reach the child" },
+        delivery: "steer", mode: "background", completion: "parent",
+      }).pipe(Effect.timeout("5 seconds"))
+      if (!started.run) throw new Error("Missing cancelled run reference")
+      expect((yield* subagent.wait({ run: started.run }).pipe(Effect.timeout("5 seconds"))).receipt)
+        .toMatchObject({ status: "cancelled", error: expect.stringContaining("Must not reach the child") })
+      expect((yield* sessions.inbox(child.id)).filter((item) => item.type === "user")).toEqual([])
+      expect((yield* sessions.context(child.id)).filter((item) => item.type === "user").map((item) => item.text))
+        .toEqual(["Create a held report"])
+    }),
+  )
+
+  it.live("recovers an accepted follow-up over an idle host job whose loop has already ended", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent, llm } = yield* admissionFixture
+      const subagent = host.experimental.subagent
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const child = yield* sessions.create({ parentID: parent.id, agent: input.agent, model: input.model })
+      const descendant = yield* sessions.create({ parentID: child.id, agent: input.agent, model: input.model })
+      const blocker = yield* sessions.prompt({ sessionID: descendant.id, text: "Pending descendant", resume: false })
+      const prepared = yield* subagent.prepare({ ...input, admissionID: "recover-handoff", target: { kind: "existing", sessionID: child.id } })
+      const admissions = yield* SubagentAdmissionStore.Service
+      const entry = yield* admissions.get("lifetime-owner", prepared.admissionID)
+      if (!entry || !prepared.promptID) throw new Error("Missing prepared admission")
+      const run = { childSessionID: child.id, generation: "interrupted-handoff" }
+      // The accepted checkpoint survived, but the replacement job row did not exist yet.
+      yield* admissions.put({ ...entry, generation: run.generation, status: "accepted", start: {
+        promptID: prepared.promptID, prompt: { text: "Recover the accepted prompt" }, delivery: "queue", mode: "background", completion: "none",
+      } })
+      const gate = yield* llm.gate()
+      const observed = yield* Deferred.make<void>()
+      const messages = sessions.messages
+      const spy = spyOn(sessions, "messages").mockImplementation((request) => messages(request).pipe(
+        Effect.tap(() => request.sessionID === child.id && request.limit === 20 ? Deferred.succeed(observed, undefined) : Effect.void),
+      ))
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const subagents = yield* SubagentJob.Service
+      const native = yield* subagents.start({
+        kind: "subagent", childSessionID: child.id, parentSessionID: parent.id, agent: input.agent, description: "Host after restart",
+      })
+      yield* gate.started.pipe(Effect.timeout("5 seconds"))
+      yield* gate.release
+      yield* sessions.wait(child.id)
+      yield* Deferred.await(observed).pipe(Effect.timeout("5 seconds"))
+      // The host loop observes messages while it holds this serializer, before it marks its generation ending.
+      yield* admissions.serialized(Effect.void)
+      const jobs = yield* Job.Service
+      expect(yield* jobs.pendingHold(child.id, native.generation)).toBeDefined()
+      expect(yield* subagent.ready({ run }).pipe(Effect.timeout("5 seconds"))).toMatchObject({ status: "running", run })
+      yield* sessions.wait(child.id)
+      expect(yield* sessions.context(child.id)).toContainEqual(expect.objectContaining({ text: "Recover the accepted prompt" }))
+      yield* sessions.cancelInbox({ sessionID: descendant.id, inboxID: blocker.id })
+      expect((yield* subagent.wait({ run }).pipe(Effect.timeout("5 seconds"))).receipt.status).toBe("completed")
+    }),
+  )
+
   it.live("finds a completed generation in the outbox and admits its report once", () =>
     Effect.gen(function* () {
       const { sessions, host, input, parent, bus } = yield* admissionFixture

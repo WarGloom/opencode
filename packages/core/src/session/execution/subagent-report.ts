@@ -177,7 +177,8 @@ export const make = (deps: Deps) => {
     }
     const unhold = Effect.gen(function* () {
       const info = yield* deps.jobs.get(report.recovery.childSessionID)
-      if (info?.status === "running") yield* deps.jobs.unhold(report.recovery.childSessionID)
+      if (info?.status === "running" && info.notificationID === report.notificationID)
+        yield* deps.jobs.unhold(report.recovery.childSessionID)
     })
     yield* Effect.gen(function* () {
       const shouldWake = yield* SubagentCompletion.deliver(
@@ -245,15 +246,23 @@ export const make = (deps: Deps) => {
       readonly outcome: "held" | "cancelled"
       readonly stopTree?: Effect.Effect<void>
       readonly poke?: boolean
+      readonly handoffGeneration?: string
     },
   ) {
+    if (options.outcome === "held" && held.get(sessionID) !== record) return false
     if (finishing.has(sessionID)) {
       if (options.stopTree) yield* options.stopTree
-      return
+      return false
     }
     finishing.add(sessionID)
-    yield* Effect.gen(function* () {
-      const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, record.boundGeneration)
+    return yield* Effect.gen(function* () {
+      const jobState = yield* deps.jobs.prepareSubagentReport(
+        sessionID,
+        record.boundGeneration,
+        undefined,
+        options.handoffGeneration,
+      )
+      if (options.handoffGeneration !== undefined && jobState.mode !== "background") return false
       if (options.stopTree) yield* options.stopTree
       if (jobState.mode === "foreground") {
         if (options.outcome === "held" && held.get(sessionID) !== record) return
@@ -305,6 +314,7 @@ export const make = (deps: Deps) => {
       yield* deps.jobs.recordSubagentReport(report)
       held.delete(sessionID)
       yield* deliverReport(report, options.poke === undefined ? undefined : { poke: options.poke })
+      return true
     }).pipe(Effect.ensuring(Effect.sync(() => void finishing.delete(sessionID))))
   })
 
@@ -318,6 +328,13 @@ export const make = (deps: Deps) => {
       ...(options?.poke === undefined ? {} : { poke: options.poke }),
     })
   })
+
+  const finishForFollowUp = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, generation: string) {
+    const record = held.get(sessionID)
+    if (!record || (yield* deps.isActive(sessionID))) return false
+    // This busy period already succeeded. Report its own output without stopping or waiting for its background work.
+    return (yield* settleHeldReport(sessionID, record, { outcome: "held", handoffGeneration: generation })) === true
+  }, Effect.uninterruptible)
 
   const recheck: (
     sessionID: SessionSchema.ID,
@@ -564,6 +581,7 @@ export const make = (deps: Deps) => {
     recheck,
     recheckAll,
     restoreHeld,
+    finishForFollowUp,
     cancelIdle,
   }
 }

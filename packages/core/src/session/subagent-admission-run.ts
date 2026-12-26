@@ -23,6 +23,7 @@ import { Session } from "../session.js"
 import { SessionDrain } from "./drain.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
+import { requireOpen } from "./session.js"
 import { SubagentAdmission } from "./subagent-admission.js"
 import { SubagentAdmissionSkills } from "./subagent-admission-skills.js"
 import { SubagentAdmissionStore } from "./subagent-admission-store.js"
@@ -53,6 +54,11 @@ const terminal = (status: SubagentAdmissionStore.Entry["status"]) =>
   status === "completed" || status === "error" || status === "cancelled"
 const anchors = (entry: SubagentAdmissionStore.Entry) =>
   entry.invocation.kind === "tool" && entry.invocation.team !== undefined
+
+const activeConflict = (admissionID: string) => new SubagentAdmissionStore.Conflict({
+  admissionID,
+  reason: "Active generation owner or completion differs",
+})
 
 export const make = Effect.gen(function* () {
   const admissions = yield* SubagentAdmissionStore.Service
@@ -112,22 +118,23 @@ export const make = Effect.gen(function* () {
   const activate = Effect.fn(function* (
     entry: SubagentAdmissionStore.Entry,
     recovered?: Extract<Job.Recovery, { kind: "subagent" }>,
+    handoff?: { readonly generation: string; readonly conflict: SubagentAdmissionStore.Conflict },
   ) {
     if (entry.start === undefined || entry.generation === undefined) return SubagentAdmission.receipt(entry)
     yield* authorization.check(entry, recovered ? "resume" : "start")
     const start = entry.start
-    if (start.delivery === "steer") yield* execution.bindPrompt?.(entry.generation, start.promptID) ?? Effect.void
-    yield* sessions.prompt({
+    const generation = entry.generation
+    const prompt = {
       sessionID: entry.childSessionID,
       id: start.promptID,
       ...start.prompt,
       metadata: start.metadata,
       delivery: start.delivery,
-      resume: false,
+      resume: false as const,
       ...(entry.skills === undefined
         ? {}
         : { acceptedSkillActivations: entry.skills.selections.map((selection) => selection.activationID) }),
-    })
+    }
     const recovery = {
       kind: "subagent" as const,
       parentSessionID: entry.parentSessionID,
@@ -136,24 +143,40 @@ export const make = Effect.gen(function* () {
       description: entry.description,
       pluginID: entry.pluginID,
       admissionID: entry.admissionID,
-      generation: entry.generation,
+      generation,
       completion: start.completion,
       completionGroup: start.completionGroup,
       afterSeq: recovered?.afterSeq,
       completionMember: recovered?.completionMember,
     }
-    const info = yield* subagents.start(recovery, start.promptID)
-    if (info.generation !== entry.generation)
-      return yield* new SubagentAdmissionStore.Conflict({
-        admissionID: entry.admissionID,
-        reason: "Child generation changed",
-      })
-    const running = { ...entry, status: "running" as const }
-    yield* admissions.put(running)
-    // Resolved explicitly: a steering follow-up joining an active generation starts no new Job.
-    yield* resolve(running, "started")
-    yield* subagents.background(recovery)
-    return SubagentAdmission.receipt(running)
+    const launch = Effect.fnUntraced(function* (publish: Effect.Effect<unknown, unknown>) {
+      if (start.delivery === "steer") yield* execution.bindPrompt?.(generation, start.promptID) ?? Effect.void
+      yield* publish
+      const info = yield* subagents.start(recovery, start.promptID, handoff && { cancel: inbox.cancelLocked })
+      if (info.generation !== generation)
+        return yield* new SubagentAdmissionStore.Conflict({
+          admissionID: entry.admissionID,
+          reason: "Child generation changed",
+        })
+      const running = { ...entry, status: "running" as const }
+      yield* admissions.put(running)
+      // Resolved explicitly: a steering follow-up joining an active generation starts no new Job.
+      yield* resolve(running, "started")
+      yield* subagents.background(recovery)
+      return SubagentAdmission.receipt(running)
+    })
+    if (handoff === undefined) return yield* launch(sessions.prompt(prompt))
+    yield* requireOpen(yield* sessions.get(entry.childSessionID))
+    // Run prompt hooks before taking the inbox lock. A wake may ring during the handoff,
+    // but its drain cannot start until the new Job and prompt are installed.
+    return yield* sessions.withPreparedPrompt(prompt, (prepared) =>
+      inbox.serialized(entry.childSessionID, Effect.gen(function* () {
+        if (!(yield* execution.finishHeldSubagent?.(entry.childSessionID, handoff.generation) ?? Effect.succeed(false)))
+          return yield* handoff.conflict
+        yield* admissions.put(entry)
+        return yield* launch(prepared.publish())
+      })),
+    )
   })
   const wait = Effect.fn(function* (pluginID: string, input: WaitInput) {
     const entry = yield* requireEntry(pluginID, { run: input.run })
@@ -215,24 +238,24 @@ export const make = Effect.gen(function* () {
             admissionID: input.admissionID,
             reason: "Start does not match accepted skills",
           })
-        const active = yield* subagents.current(entry.childSessionID)
+        const active = yield* subagents.current(entry.childSessionID, "handoff")
         const owner = active && (yield* admissions.forChild(entry.childSessionID, active.generation)).at(0)
-        if (
-          active?.status === "running" &&
-          (owner?.pluginID !== pluginID || owner.start?.completion !== input.completion)
-        )
-          return yield* new SubagentAdmissionStore.Conflict({
-            admissionID: input.admissionID,
-            reason: "Active generation owner or completion differs",
-          })
+        const handoff = active && owner === undefined && input.mode === "background"
+          ? active.generation : undefined
+        const join = active && handoff === undefined
+        if (join && (owner?.pluginID !== pluginID || owner.start?.completion !== input.completion))
+          return yield* activeConflict(input.admissionID)
         const accepted = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(SubagentAdmissionStore.Entry))(
           JSON.stringify({
             ...entry,
             status: "accepted",
-            generation: active?.status === "running" ? active.generation : crypto.randomUUID(),
+            generation: join ? active.generation : crypto.randomUUID(),
             start: { ...input, promptID },
           }),
         )
+        if (handoff !== undefined) return yield* activate(accepted, undefined, {
+          generation: handoff, conflict: activeConflict(entry.admissionID),
+        })
         yield* authorization.check(accepted)
         yield* admissions.put(accepted)
         return yield* activate(accepted)
@@ -272,13 +295,18 @@ export const make = Effect.gen(function* () {
           return SubagentAdmission.receipt(entry)
         }
         if (entry.status !== "accepted" && entry.status !== "running") return SubagentAdmission.receipt(entry)
-        const active = yield* subagents.current(entry.childSessionID)
+        const active = yield* subagents.current(entry.childSessionID, "handoff")
         if (active?.generation === input.run.generation) return SubagentAdmission.receipt(entry)
-        if (active !== undefined)
-          return yield* new SubagentAdmissionStore.Conflict({
+        if (active !== undefined) {
+          const conflict = new SubagentAdmissionStore.Conflict({
             admissionID: entry.admissionID,
             reason: "Recovered generation was superseded",
           })
+          if (entry.status === "accepted" && entry.start?.mode === "background" && background === undefined &&
+            (yield* admissions.forChild(entry.childSessionID, active.generation)).length === 0)
+            return yield* activate(entry, undefined, { generation: active.generation, conflict })
+          return yield* conflict
+        }
         const resumed =
           entry.status === "running" &&
           background?.recovery.kind === "subagent" &&

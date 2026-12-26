@@ -264,6 +264,7 @@ export interface Interface {
     id: string,
     boundGeneration?: number,
     creationTickCancelled?: boolean,
+    handoffGeneration?: string,
   ) => Effect.Effect<SubagentReportState>
   readonly recordSubagentReport: (report: SubagentOutboxReport) => Effect.Effect<void>
   readonly deleteBackgroundRow: (notificationID: SessionMessage.ID) => Effect.Effect<void>
@@ -1056,7 +1057,7 @@ export const make = Effect.gen(function* () {
   })
 
   const prepareSubagentReport: Interface["prepareSubagentReport"] = Effect.fn("Job.prepareSubagentReport")(
-    function* (id, boundGeneration, creationTickCancelled) {
+    function* (id, boundGeneration, creationTickCancelled, handoffGeneration) {
       return yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [SubagentReportState, Map<string, Active>] => {
         const job = jobs.get(id)
         // A generation reports at most once, even when an earlier attempt only observed a cancel.
@@ -1064,6 +1065,15 @@ export const make = Effect.gen(function* () {
           return [{ mode: "none" }, jobs]
         }
         const live = job.info.status === "running" && !job.settling
+        if (
+          handoffGeneration !== undefined &&
+          (!live ||
+            job.info.generation !== handoffGeneration ||
+            !job.held ||
+            Deferred.isDoneUnsafe(job.held) ||
+            job.recovery?.kind !== "subagent" ||
+            job.recovery.pluginID !== undefined)
+        ) return [{ mode: "none" }, jobs]
         if (job.recovery?.kind === "subagent" && job.recovery.pluginID !== undefined) {
           const report: SubagentReportState = job.held && !Deferred.isDoneUnsafe(job.held)
             ? { mode: "foreground", releaseHold: Deferred.succeed(job.held, undefined).pipe(Effect.asVoid) }

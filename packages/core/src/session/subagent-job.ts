@@ -25,6 +25,7 @@ import { Event } from "@opencode/schema/event"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 type StopTree = (sessionID: SessionSchema.ID) => Effect.Effect<void>
+type HeldHandoff = { readonly cancel: SessionInbox.Interface["cancelLocked"] }
 type Admitted = { readonly sessionID: Session.ID; readonly ids: Set<SessionMessage.ID> }
 type Outcome = Pick<Job.Info, "id" | "generation" | "status" | "output" | "error">
 
@@ -42,12 +43,12 @@ const annotate = <T extends Outcome>(info: T, note: string): T =>
 
 export interface Interface {
   /** `promptID` names the child prompt admitted for the started or joined generation; closing the generation cancels it if unread. */
-  readonly start: (recovery: Recovery, promptID?: SessionMessage.ID) => Effect.Effect<Job.Info>
+  readonly start: (recovery: Recovery, promptID?: SessionMessage.ID, handoff?: HeldHandoff) => Effect.Effect<Job.Info>
   /** Cancels the admitted prompts a closed generation never read and appends what was not delivered to its outcome. */
   readonly settle: <T extends Outcome>(info: T) => Effect.Effect<T>
   background: (recovery: Recovery) => Effect.Effect<void>
   notify: (recovery: Recovery, startedAt: number) => Effect.Effect<void>
-  current: (childSessionID: Session.ID) => Effect.Effect<Job.Info | undefined>
+  current: (childSessionID: Session.ID, mode?: "handoff") => Effect.Effect<Job.Info | undefined>
   /** Settles the child's running rows that no Job or admission owns any more; see `settleOrphans`. */
   readonly settleOrphans: (childSessionID: string) => Effect.Effect<void>
   readonly join: (
@@ -362,7 +363,7 @@ const make = Effect.gen(function* () {
       yield* execution.bindPrompt?.(recovery.generation, item.id) ?? Effect.void
     }
   })
-  const current = Effect.fn(function* (childSessionID: Session.ID) {
+  const current = Effect.fn(function* (childSessionID: Session.ID, mode?: "handoff") {
     const info = yield* jobs.get(childSessionID)
     if (info === undefined) return undefined
     if (info.status !== "running") {
@@ -370,6 +371,9 @@ const make = Effect.gen(function* () {
       return undefined
     }
     if (!ending.has(info.generation)) return info
+    // The native loop can finish before its held report. A plugin handoff must not wait for the hold to clear.
+    if (mode === "handoff" && (yield* jobs.pendingHold(childSessionID, info.generation)) &&
+      (yield* admissions.forChild(childSessionID, info.generation)).length === 0) return info
     yield* jobs.wait({ id: childSessionID, generation: info.generation })
     return undefined
   })
@@ -381,16 +385,21 @@ const make = Effect.gen(function* () {
     )
 
   // Cancels the entry's unread prompts and words what was left undelivered.
-  const cancelUnread = (entry: Admitted): Effect.Effect<string | undefined> =>
+  const cancelUnread = (entry: Admitted, handoff?: HeldHandoff): Effect.Effect<string | undefined> =>
     unread(entry).pipe(
       Effect.flatMap((items) =>
-        Effect.forEach(items, (item) =>
-          sessions.cancelInbox({ sessionID: entry.sessionID, inboxID: item.id }).pipe(
-            Effect.as([{ id: item.id, text: item.payload.text }]),
-            // The child consumed it meanwhile, or the session is gone: nothing is left to cancel.
-            Effect.catchTag(["Session.InboxConflictError", "Session.NotFoundError"], () => Effect.succeed([])),
-          ),
-        ),
+        Effect.forEach(items, (item) => {
+          const cancelled = [{ id: item.id, text: item.payload.text }]
+          return handoff
+            ? handoff.cancel({ sessionID: entry.sessionID, id: item.id }).pipe(
+                Effect.as(cancelled), Effect.catchTag("SessionInbox.LifecycleConflict", () => Effect.succeed([])),
+              )
+            : sessions.cancelInbox({ sessionID: entry.sessionID, inboxID: item.id }).pipe(
+                Effect.as(cancelled),
+                // The child consumed it meanwhile, or the session is gone: nothing is left to cancel.
+                Effect.catchTag(["Session.InboxConflictError", "Session.NotFoundError"], () => Effect.succeed([])),
+              )
+        }),
       ),
       Effect.map((cancelled) => {
         const prompts = cancelled.flat()
@@ -407,7 +416,7 @@ const make = Effect.gen(function* () {
 
   // The first caller closes a generation's admitted prompts and shares its note with later callers. The claim is
   // taken before the cancel runs, so an interrupted caller must not abandon it: the cancel runs to completion.
-  const close = (generation: string): Effect.Effect<string | undefined> =>
+  const close = (generation: string, handoff?: HeldHandoff): Effect.Effect<string | undefined> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.suspend(() => {
         const closed = closing.get(generation)
@@ -420,7 +429,7 @@ const make = Effect.gen(function* () {
         closing.set(generation, done)
         // Whatever the cancel's exit, the waiters get an answer: an interrupt cause never reaches them.
         return release.pipe(
-          Effect.andThen(cancelUnread(entry)),
+          Effect.andThen(cancelUnread(entry, handoff)),
           Effect.onExit((exit) => Deferred.succeed(done, Exit.isSuccess(exit) ? exit.value : undefined)),
         )
       }),
@@ -428,7 +437,10 @@ const make = Effect.gen(function* () {
 
   // Registers a prompt for its generation. A generation that closed without the admissions lock (a cancel) never saw
   // it, so the prompt is cancelled and reported at once, the way the generation's observer would have.
-  const register = Effect.fnUntraced(function* (recovery: Recovery, info: Job.Info, promptID: SessionMessage.ID) {
+  const register = Effect.fnUntraced(function* (
+    recovery: Recovery, info: Job.Info, prompt: { id: SessionMessage.ID; handoff?: HeldHandoff },
+  ) {
+    const promptID = prompt.id
     const entry = admitted.get(info.generation)
     if (entry === undefined)
       admitted.set(info.generation, { sessionID: recovery.childSessionID, ids: new Set([promptID]) })
@@ -436,6 +448,11 @@ const make = Effect.gen(function* () {
     const live = yield* jobs.get(recovery.childSessionID)
     if (!closing.has(info.generation) && live?.generation === info.generation && live.status === "running") {
       yield* execution.bindPrompt?.(info.generation, promptID) ?? Effect.void
+      return
+    }
+    if (prompt.handoff) {
+      yield* close(info.generation, prompt.handoff)
+      if (live?.generation !== info.generation || live.quiet) closing.delete(info.generation)
       return
     }
     const registered = admitted.get(info.generation)
@@ -524,10 +541,14 @@ const make = Effect.gen(function* () {
   const startGeneration = Effect.fn(function* (
     recovery: Recovery,
     promptID?: SessionMessage.ID,
-    active?: Job.Info,
+    existing?: Job.Info | HeldHandoff,
   ) {
     yield* restorePrompts(recovery)
-    const currentJob = active ?? (recovery.pluginID === undefined ? undefined : yield* current(recovery.childSessionID))
+    const handoff = existing && "cancel" in existing ? existing : undefined
+    const currentJob = existing === undefined
+      ? (recovery.pluginID === undefined ? undefined : yield* current(recovery.childSessionID))
+      : "generation" in existing ? existing : undefined
+    const generation = recovery.generation ?? crypto.randomUUID()
     // A native follow-up during settlement needs a new job, but its wake must still be cancellable.
     // A forced resume after the old execution releases would revive work a stop already silenced.
     const settling = recovery.pluginID === undefined && promptID !== undefined && currentJob !== undefined &&
@@ -553,7 +574,7 @@ const make = Effect.gen(function* () {
         recovery,
         background: recovery.pluginID === undefined,
         held: restoreHeld,
-        generation: recovery.generation,
+        generation,
         notificationID:
           recovery.generation === undefined ? undefined : SessionMessage.ID.make(`msg_subagent_${recovery.generation}`),
         durable: recovery.pluginID !== undefined,
@@ -578,9 +599,7 @@ const make = Effect.gen(function* () {
           const startedSeq =
             (yield* execution.periodStartSeq(recovery.childSessionID)) ??
             (yield* Bus.latestSequence(db, recovery.childSessionID))
-          const info = yield* jobs.get(recovery.childSessionID)
-          const generation = info?.generation ?? recovery.generation
-          const revision = generation === undefined ? 0 : (revisions.get(generation) ?? 0)
+          const revision = revisions.get(generation) ?? 0
           const abandoned = yield* execution.recovery(recovery.childSessionID, generation).pipe(Effect.result)
           if (recovery.pluginID !== undefined && abandoned._tag === "Failure")
             return yield* Effect.fail(abandoned.failure)
@@ -612,6 +631,8 @@ const make = Effect.gen(function* () {
               recovered = (recoveryResult._tag === "Success" && recoveryResult.success === "committed") || recovered
               const result = yield* admissions.serialized(
                 Effect.gen(function* () {
+                  const info = yield* jobs.get(recovery.childSessionID)
+                  if (info?.generation !== generation) return Exit.succeed("")
                   if (yield* execution.isActive(recovery.childSessionID)) return undefined
                   yield* restorePrompts(recovery)
                   const messages = yield* sessions.messages({
@@ -628,7 +649,6 @@ const make = Effect.gen(function* () {
                     if (child.outcome !== "succeeded") return "await-start" as const
                     recovered = true
                   }
-                  const info = yield* jobs.get(recovery.childSessionID)
                   const child = yield* sessions.get(recovery.childSessionID)
                   const failedAt = messages.findIndex((message) => message.id === failedIdle)
                   // A run that answered after the failed resume, such as a model fallback's continuation, decides the outcome.
@@ -640,15 +660,13 @@ const make = Effect.gen(function* () {
                     !recovered &&
                     !answered &&
                     Exit.isFailure(resumed) &&
-                    (generation === undefined || (revisions.get(generation) ?? 0) === revision)
+                    (revisions.get(generation) ?? 0) === revision
                   // A plugin generation is still open, so a prompt admitted for it that the finished run left unread had
                   // its wake lost: start the next run for it. A native generation already reported at the child's
                   // settlement, so a later run's answer would reach nobody; its unread prompts are cancelled when it closes.
-                  const entry =
-                    recovery.pluginID === undefined || info === undefined ? undefined : admitted.get(info.generation)
+                  const entry = recovery.pluginID === undefined ? undefined : admitted.get(generation)
                   if (
                     entry !== undefined &&
-                    info !== undefined &&
                     !resumeFailed &&
                     child.outcome !== "failed" &&
                     child.outcome !== "interrupted"
@@ -671,11 +689,11 @@ const make = Effect.gen(function* () {
                     // Keep the generation open until the job notifier wakes the child. Include finished jobs
                     // whose notice is not yet admitted; the notifier consumes the row only after waking.
                     if (outstanding) return { held: child, assistantID: assistant?.id }
-                    const hold = info && (yield* jobs.pendingHold(child.id, info.generation))
+                    const hold = yield* jobs.pendingHold(child.id, generation)
                     if (hold) return { hold }
                     if ((yield* execution.isActive(child.id)) || (yield* Deferred.isDone(started))) return undefined
                   }
-                  if (info !== undefined) ending.add(info.generation)
+                  ending.add(generation)
                   if (resumeFailed) return Exit.failCause(resumed.cause)
                   if (child.outcome === "failed" || child.outcome === "interrupted")
                     return Exit.fail(assistant?.error ?? new Error(`Subagent execution ${child.outcome}`))
@@ -699,7 +717,6 @@ const make = Effect.gen(function* () {
                       )
                     if (
                       observed !== undefined &&
-                      generation !== undefined &&
                       (joined !== undefined || (observed.id === assistant?.id && hasText(observed)))
                     ) {
                       const entries = yield* admissions.forChild(recovery.childSessionID, generation)
@@ -750,13 +767,15 @@ const make = Effect.gen(function* () {
           Effect.onExit(() =>
             Effect.gen(function* () {
               const info = yield* jobs.get(recovery.childSessionID)
-              if (info !== undefined) ending.add(info.generation)
+              if (info?.generation === generation) ending.add(generation)
             }),
           ),
         ),
       })
       .pipe(
-        Effect.tap((info) => (promptID === undefined ? Effect.void : register(recovery, info, promptID))),
+        Effect.tap((info) => (promptID === undefined ? Effect.void : register(recovery, info, {
+          id: promptID, handoff,
+        }))),
         Effect.tap((info) =>
           recovery.pluginID === undefined ? Effect.void : execution.bindJob(recovery.childSessionID, info.generation),
         ),
@@ -800,14 +819,14 @@ const make = Effect.gen(function* () {
       )
   })
   return Service.of({
-    start: (recovery, promptID) =>
+    start: (recovery, promptID, handoff) =>
       (recovery.pluginID === undefined
         ? Effect.gen(function* () {
             // Never hold the process-wide admission lock while waiting for a settling generation.
             const active = yield* current(recovery.childSessionID)
             return yield* admissions.serialized(startGeneration(recovery, promptID, active))
           })
-        : startGeneration(recovery, promptID)
+        : startGeneration(recovery, promptID, handoff)
       ).pipe(Effect.setContext(context)),
     settle,
     current,
@@ -826,7 +845,7 @@ const make = Effect.gen(function* () {
       yield* publish
       if (admitted.get(info.generation)?.ids.has(promptID)) return true
       revisions.set(info.generation, (revisions.get(info.generation) ?? 0) + 1)
-      yield* register(recovery, info, promptID)
+      yield* register(recovery, info, { id: promptID })
       yield* execution.wake(recovery.childSessionID)
       return true
     }),

@@ -78,6 +78,8 @@ export interface Interface {
   readonly recheckSubagentReports?: () => Effect.Effect<void>
   /** Restores held-report bookkeeping for a rehydrated unclaimed subagent row after restart. */
   readonly restoreHeldSubagent?: (sessionID: SessionSchema.ID, afterSeq?: number) => Effect.Effect<void>
+  /** Closes only the matching idle host report. Caller holds the child's inbox lock through the new start. */
+  readonly finishHeldSubagent?: (sessionID: SessionSchema.ID, generation: string) => Effect.Effect<boolean>
   /** Stops a cancelled idle held subagent's tree and optionally delivers its cancelled report. */
   readonly cancelIdleSubagent?: (
     sessionID: SessionSchema.ID,
@@ -521,6 +523,7 @@ export const layer = Layer.effect(
           ),
       recheckSubagentReports: () => subagentReport.recheckAll(),
       restoreHeldSubagent: (sessionID, afterSeq) => subagentReport.restoreHeld(sessionID, afterSeq),
+      finishHeldSubagent: subagentReport.finishForFollowUp,
       cancelIdleSubagent: (sessionID, stop, options) =>
         subagentReport
           .cancelIdle(sessionID, stop, options.report)

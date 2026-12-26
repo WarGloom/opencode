@@ -187,12 +187,14 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
   const serialized = <A, E, R>(sessionID: SessionSchema.ID, effect: Effect.Effect<A, E, R>) =>
     locks.withLock(sessionID)(effect)
 
-  const publishMutation = <A, E, R>(input: PendingRef, effect: Effect.Effect<A, E, R>) =>
-    serialized(input.sessionID, effect).pipe(
+  const mutationResult = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
       Effect.asVoid,
       // Bus projectors abort their transaction through the defect channel.
       Effect.catchDefect((defect) => (defect instanceof LifecycleConflict ? Effect.fail(defect) : Effect.die(defect))),
     )
+  const publishMutation = <A, E, R>(input: PendingRef, effect: Effect.Effect<A, E, R>) =>
+    serialized(input.sessionID, mutationResult(effect))
 
   /** First admission wins for matching Session and type, without preparing a new payload. */
   const reconcile = Effect.fn("SessionInbox.reconcile")(function* <Type extends Item["type"]>(request: {
@@ -542,14 +544,17 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     )
   })
 
-  const cancel = Effect.fn("SessionInbox.cancel")((input: PendingRef) =>
-    publishMutation(
-      input,
+  // A caller that already holds the Session inbox lock must not reacquire it.
+  const cancelLocked = Effect.fn("SessionInbox.cancelLocked")((input: PendingRef) =>
+    mutationResult(
       bus.publish(SessionEvent.InboxCancelled, {
         sessionID: input.sessionID,
         inboxID: input.id,
       }),
     ),
+  )
+  const cancel = Effect.fn("SessionInbox.cancel")((input: PendingRef) =>
+    serialized(input.sessionID, cancelLocked(input)),
   )
 
   const steer = Effect.fn("SessionInbox.steer")((input: PendingRef) =>
@@ -600,6 +605,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     resolveChild,
     admitAfter,
     cancel,
+    cancelLocked,
     steer,
     queue,
   }
