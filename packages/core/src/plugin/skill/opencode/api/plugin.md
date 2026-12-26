@@ -4,7 +4,7 @@
 
 Retrieve enabled server plugins and their current status.
 
-Returns: `{ location: Location.PublicRef; data: Plugin.Info[] }`
+Returns: `{ location: Location.PublicRef; data: Plugin.Info[]; ready: boolean }`
 
 ## POST /api/plugin/check
 
