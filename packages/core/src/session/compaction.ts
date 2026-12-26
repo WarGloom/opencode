@@ -32,6 +32,7 @@ import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { aiClient } from "../effect/app-node-platform.js"
+import { Flag } from "../flag.js"
 import { ProviderConcurrency } from "../provider-concurrency.js"
 import { Job } from "../job.js"
 import { Model } from "../model.js"
@@ -44,7 +45,6 @@ import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
-import type { SessionSchema } from "./schema.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
@@ -297,6 +297,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const agents = yield* Agent.Service
     const bus = yield* Bus.Service
+    const flags = yield* Flag.Service
     const jobs = yield* Job.Service
     const llm = yield* AI.Service
     const limiter = yield* ProviderConcurrency.Service
@@ -1178,6 +1179,7 @@ export const node = makeLocationNode({
     Agent.node,
     Bus.node,
     Database.node,
+    Flag.node,
     Job.node,
     aiClient,
     ProviderConcurrency.node,

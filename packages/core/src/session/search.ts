@@ -318,7 +318,7 @@ const searchSessions = Effect.fnUntraced(function* (
   input: SearchInput & { readonly query: string },
 ): Effect.fn.Return<SearchOutput, IndexUnavailableError> {
   const parsed = parseDateRange(input.since, input.until)
-  const range: DateRange = parsed instanceof InvalidDateError ? {} : parsed
+  const range: DateRange = parsed instanceof InvalidDateError ? { since: undefined, until: undefined } : parsed
   // SQLite's FTS5 MATCH parser truncates at NUL mid-quote, leaving quoted terms unterminated.
   const query = input.query.replaceAll("\0", " ")
   const expression = matchQuery(SessionSearchIndex.foldText(query))

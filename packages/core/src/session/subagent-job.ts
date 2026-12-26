@@ -708,7 +708,7 @@ const make = Effect.gen(function* () {
                           yield* admissions.put({ ...entry, outputModel: observed.model })
                       }
                     }
-                    return Exit.succeed(joined ? SubagentCompletion.texts(joined.success) : SubagentCompletion.text(assistant))
+                    return Exit.succeed(joined ? SubagentCompletion.texts(joined.success) : SubagentCompletion.texts(assistant ? [assistant] : []))
                   }
                   return Exit.succeed("")
                 }),

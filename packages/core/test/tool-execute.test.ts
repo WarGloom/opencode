@@ -795,7 +795,7 @@ describe("execute output truncation", () => {
   it.live("a throw shows its error first and the logs before it", () =>
     run(`for (let i = 1; i <= 5000; i++) console.log("log " + i)\nthrow new Error("boom")`, (text) =>
       Effect.sync(() => {
-        expect(text).toMatch(/^.*boom.*\n/)
+        expect(text).toMatch(/^Code Mode failed \[ExecutionFailure\]\n.*boom.*\n/)
         expect(text).toContain("\n\nLogs:\nlog 1\n")
         expect(text.endsWith("\nlog 5000")).toBe(true)
       }),
@@ -1450,7 +1450,7 @@ it.effect("execute marks interrupted sibling calls as interrupted, not error", (
       { tool: "slow", status: "interrupted", input: { name: "b" } },
     ])
     expect(batch.output.output).toEndWith(
-      "Failed call: #2 fail\n\nTool calls that already ran; a failed script doesn't undo them:\n- #1 slow (interrupted; it may have partly run)\n- #3 slow (interrupted; it may have partly run)",
+      "Failed call: #2 fail\n\nThe following tool calls already ran before the script failed:\n- #1 slow (interrupted; it may have partly run)\n- #3 slow (interrupted; it may have partly run)",
     )
   }),
 )

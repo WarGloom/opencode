@@ -1,6 +1,6 @@
 import { describe, expect, spyOn } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Scope, Exit } from "effect"
-import { AI, AIError } from "@opencode/ai/effect"
+import { AI, AIError, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { languageModel } from "../../ai/test/lib/model"
 import { TestAI, TestLLM } from "@opencode/ai/testing"
@@ -173,7 +173,7 @@ describe("subagent admission lifecycle", () => {
     const completion = boundary === "drain" ? "parent" : "none"
     it.live(`releases a plugin generation after a descendant inbox blocker clears through ${boundary} (completion: ${completion})`, () =>
       Effect.gen(function* () {
-        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({ subagent_join: true })
+        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({})
         const jobs = yield* Job.Service
         const inbox = yield* SessionInbox.Service
         yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
@@ -236,7 +236,7 @@ describe("subagent admission lifecycle", () => {
     Effect.gen(function* () {
       const { sessions, host, input, parent, llm } = yield* admissionFixture
       yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
-      yield* llm.push(TestLLM.toolCalls())
+      yield* llm.push(TestLLM.stop(StreamEvent.toolCall({ id: "hosted-1", name: "web_search", input: {}, providerExecuted: true })))
       const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "output-model-no-text", target: { kind: "create" } })
       const receipt = yield* host.experimental.subagent.start({ admissionID: prepared.admissionID, prompt: { text: "inspect" }, delivery: "queue", mode: "foreground", completion: "none" }).pipe(Effect.timeout("2 seconds"))
       expect(receipt.status).toBe("completed")
@@ -374,7 +374,7 @@ describe("subagent admission lifecycle", () => {
   for (const completion of ["parent", "none"] as const) {
     it.live(`restores a held plugin generation without replaying its joined replies (completion: ${completion})`, () =>
       Effect.gen(function* () {
-        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({ subagent_join: true })
+        const { sessions, host, input, parent, bus, llm } = yield* admissionFixtureWithConfig({})
         yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
         const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "restart-held", target: { kind: "create" } })
         const descendant = yield* sessions.create({ parentID: prepared.childSessionID, agent: input.agent, model: input.model })
