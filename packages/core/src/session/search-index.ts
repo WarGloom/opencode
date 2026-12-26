@@ -512,7 +512,7 @@ const readState = (db: DatabaseService) =>
     )
 
 /** A state this version wrote and can read. */
-const current = (state: { readonly version: number } | undefined): state is State =>
+export const current = (state: { readonly version: number } | undefined): state is State =>
   state?.version === Version && "status" in state
 
 const writeState = (db: DatabaseService, state: State) => {

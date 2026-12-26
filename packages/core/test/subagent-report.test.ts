@@ -1095,7 +1095,6 @@ describe("SubagentReport joined settlement", () => {
         scope,
         ({ sessionID }) =>
           sessionID === nested ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void,
-        { join: true },
       )
       const execution = Context.get(context, SessionExecution.Service)
       yield* execution.wake(nested)
