@@ -339,7 +339,7 @@ describe("subagent admission lifecycle", () => {
     }),
   )
 
-  it.live("finds a completed generation in the outbox and admits its report once", () =>
+  for (const status of ["completed", "error"] as const) it.live(`finds a terminal generation (${status}) in the outbox and admits its report once`, () =>
     Effect.gen(function* () {
       const { sessions, host, input, parent, bus } = yield* admissionFixture
       yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
@@ -349,12 +349,15 @@ describe("subagent admission lifecycle", () => {
       if (!entry) throw new Error("Missing prepared admission")
       const run = { childSessionID: entry.childSessionID, generation: "retained-report" }
       const notificationID = SessionMessage.ID.make("msg_subagent_retained-report")
-      yield* store.put({ ...entry, status: "completed", generation: run.generation })
+      const outcome = status === "error" ? { error: "Wake failed" } : { output: "result" }
+      yield* store.put({ ...entry, status, ...outcome, generation: run.generation,
+        ...(status === "error" ? { unreportedAnswers: "Answer before restart" } : {}),
+      })
       const db = (yield* Database.Service).db
       // This is the durable state after settlement and before report admission.
       yield* db.insert(JobTable).values({
         id: run.childSessionID, notification_id: notificationID, session_id: parent.id, child_session_id: run.childSessionID,
-        kind: "subagent", status: "completed", output: "result",
+        kind: "subagent", status, ...outcome,
         recovery: { ...run, kind: "subagent", pluginID: "lifetime-owner", admissionID: entry.admissionID,
           parentSessionID: parent.id, agent: entry.agent, description: "owed report", completion: "parent" },
       }).run()
@@ -362,7 +365,7 @@ describe("subagent admission lifecycle", () => {
       yield* bus.listen((event) => {
         if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
         const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
-        if (data.inboxID === notificationID) notices.push(data.inboxID)
+        if (data.inboxID === notificationID && data.item.type === "synthetic") notices.push(data.item.payload.text)
         return Effect.void
       })
       const locations = yield* LocationServiceMap.Service
@@ -375,7 +378,10 @@ describe("subagent admission lifecycle", () => {
 
       yield* Effect.all([host.experimental.subagent.ready({ run }), host.experimental.subagent.ready({ run })], { concurrency: 2 })
       expect((yield* reportWork("lifetime-owner", true)).reports).toEqual([])
-      expect(notices).toEqual([notificationID])
+      expect(notices).toEqual([expect.stringContaining(status === "error"
+        ? "Wake failed\n\nUnreported answers:\nAnswer before restart"
+        : "\nresult\n")])
+      expect(yield* host.experimental.subagent.get({ run })).toMatchObject({ status, ...outcome })
     }),
   )
   // The durable state a restart leaves before the plugin recovers a generation: a row and an admission without a Job.
@@ -440,6 +446,61 @@ describe("subagent admission lifecycle", () => {
       expect(yield* sessions.messages({ sessionID: orphan })).toEqual([])
       expect(yield* sessions.inbox(parent.id)).toEqual([])
       expect(yield* llm.requests()).toEqual([])
+    }),
+  )
+
+  it.live("reports earlier answers once when a held background plugin wake fails", () =>
+    Effect.gen(function* () {
+      const { sessions, host, input, parent, bus, llm } = yield* admissionFixture
+      const jobs = yield* Job.Service
+      yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+      const prepared = yield* host.experimental.subagent.prepare({ ...input, admissionID: "held-failure", target: { kind: "create" } })
+      const child = prepared.childSessionID
+      const descendant = yield* sessions.create({ parentID: child, agent: input.agent, model: input.model })
+      const blocker = yield* sessions.prompt({ sessionID: descendant.id, text: "Hold child", resume: false })
+      yield* llm.push(TestLLM.text("Answer before failure", "held"))
+      const started = yield* host.experimental.subagent.start({
+        admissionID: prepared.admissionID, prompt: { text: "Inspect" }, delivery: "queue", mode: "background", completion: "parent",
+      })
+      if (!started.run) throw new Error("Native start omitted its run reference")
+      const run = started.run
+      yield* sessions.wait(child)
+      expect(yield* jobs.subagentAfterSeq(child)).toBeNumber()
+      const notices: string[] = []
+      yield* bus.listen((event) => {
+        if (event.type !== SessionEvent.InboxEnqueued.type || event.durable?.aggregateID !== parent.id) return Effect.void
+        const data = Schema.decodeUnknownSync(Schema.toType(SessionEvent.InboxEnqueued.data))(event.data)
+        if (data.item.type === "synthetic" && data.item.payload.metadata?.childID === child) notices.push(data.item.payload.text)
+        return Effect.void
+      })
+      const acknowledged = yield* jobs.acknowledged(child)
+      if (!acknowledged) throw new Error("Held Job omitted its acknowledgement")
+      yield* llm.push(TestLLM.failAfter(new AIError({ reason: new AIError.InvalidRequest({ message: "Wake failed" }) })))
+      yield* sessions.prompt({ sessionID: child, text: "Wake" })
+      const result = yield* host.experimental.subagent.wait({ run }).pipe(Effect.timeout("5 seconds"))
+      yield* Deferred.await(acknowledged).pipe(Effect.timeout("5 seconds"))
+      expect(result.receipt).toMatchObject({ status: "error", error: "Wake failed" })
+      expect((yield* jobs.get(child))?.error).toBe("Wake failed")
+      expect(notices).toEqual([expect.stringContaining("Wake failed\n\nUnreported answers:\nAnswer before failure")])
+      expect(yield* jobs.subagentAfterSeq(child)).toBeUndefined()
+
+      yield* sessions.cancelInbox({ sessionID: descendant.id, inboxID: blocker.id })
+      yield* sessions.wait(parent.id)
+      const successor = yield* host.experimental.subagent.prepare({ ...input, admissionID: "held-successor", target: { kind: "existing", sessionID: child } })
+      yield* llm.push(TestLLM.text("Successor answer", "successor"))
+      const next = yield* host.experimental.subagent.start({
+        admissionID: successor.admissionID, prompt: { text: "Continue" }, delivery: "queue", mode: "background", completion: "parent",
+      })
+      if (!next.run) throw new Error("Successor omitted its run reference")
+      expect(next.run.generation).not.toBe(run.generation)
+      const nextAck = yield* jobs.acknowledged(child)
+      if (!nextAck) throw new Error("Successor omitted its acknowledgement")
+      expect((yield* host.experimental.subagent.wait({ run: next.run }).pipe(Effect.timeout("5 seconds"))).receipt)
+        .toMatchObject({ status: "completed", output: "Successor answer" })
+      yield* Deferred.await(nextAck).pipe(Effect.timeout("5 seconds"))
+      expect(notices).toHaveLength(2)
+      expect(notices[1]).toContain("\nSuccessor answer\n")
+      expect(notices[1]).not.toContain("Answer before failure")
     }),
   )
 

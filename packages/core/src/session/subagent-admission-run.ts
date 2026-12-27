@@ -291,6 +291,7 @@ export const make = Effect.gen(function* () {
             ...background,
             ...outcome,
             recovery: background.recovery,
+            unreportedAnswers: entry.unreportedAnswers,
           })
           return SubagentAdmission.receipt(entry)
         }

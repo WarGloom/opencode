@@ -260,6 +260,8 @@ export interface Interface {
     id: string,
     runGeneration?: string,
   ) => Effect.Effect<{ readonly generation: number; readonly running: boolean; readonly unreportedAfterSeq?: number } | undefined>
+  /** Forget a job's cursor once a report durably owns its remaining answers. */
+  readonly retireSubagentCursor: (id: string, generation: number) => Effect.Effect<void>
   readonly prepareSubagentReport: (
     id: string,
     boundGeneration?: number,
@@ -1067,6 +1069,14 @@ export const make = Effect.gen(function* () {
     return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancelledByCaller === true
   })
 
+  const retireSubagentCursor: Interface["retireSubagentCursor"] = (id, generation) =>
+    SynchronizedRef.update(state.jobs, (jobs) => {
+      const job = jobs.get(id)
+      if (job?.generation !== generation || job.recovery?.kind !== "subagent") return jobs
+      const { afterSeq, ...recovery } = job.recovery
+      return afterSeq === undefined ? jobs : new Map(jobs).set(id, { ...job, recovery })
+    })
+
   const prepareSubagentReport: Interface["prepareSubagentReport"] = Effect.fn("Job.prepareSubagentReport")(
     function* (id, boundGeneration, creationTickCancelled, handoffGeneration) {
       return yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [SubagentReportState, Map<string, Active>] => {
@@ -1173,6 +1183,7 @@ export const make = Effect.gen(function* () {
     completeBackground,
     isCancelled,
     currentGeneration,
+    retireSubagentCursor,
     prepareSubagentReport,
     updateCompletionSnapshot: (notificationID, recovery) =>
       db

@@ -71,7 +71,7 @@ type Held = {
 type PostCommit =
   | { readonly type: "none" }
   | { readonly type: "cleanup"; readonly notificationID: SessionMessage.ID }
-  | { readonly type: "deliver"; readonly report: Job.SubagentOutboxReport }
+  | { readonly type: "deliver"; readonly report: Job.SubagentOutboxReport; readonly retireCursor?: number }
 
 const buildReport = (
   jobState: Job.SubagentReportState,
@@ -130,18 +130,39 @@ export const make = (deps: Deps) => {
     outcome: SettleOutcome,
     startedSeq: number | undefined,
     mode: "background" | "none",
-  ): Effect.fn.Return<{ readonly status: Exclude<Job.Status, "running">; readonly body: string } | undefined> {
-    if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
-    if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
+  ): Effect.fn.Return<
+    | {
+        readonly status: Exclude<Job.Status, "running">
+        readonly body: string
+        readonly includesAnswers?: true
+      }
+    | undefined
+  > {
+    const failure =
+      outcome.type === "failed"
+        ? { status: "error" as const, body: outcome.error.message }
+        : outcome.type === "interrupted"
+          ? { status: "cancelled" as const, body: "Subagent cancelled" }
+          : undefined
+    // Without a boundary we can't tell whether earlier replies have already been reported.
+    if (failure && startedSeq === undefined) return failure
     // A corrupt message row must not abort the release or skip the outbox row.
     const assistants = yield* deps.store
       .turnFinalAssistantsAfter({ sessionID, afterSeq: startedSeq })
       .pipe(Effect.result)
-    if (Result.isFailure(assistants)) return { status: "error", body: assistants.failure.message }
+    if (Result.isFailure(assistants)) return failure ?? { status: "error", body: assistants.failure.message }
+    const answers = SubagentCompletion.texts(
+      startedSeq === undefined ? assistants.success.slice(-1) : assistants.success,
+      "",
+    )
+    if (failure)
+      return answers
+        ? { ...failure, body: SubagentCompletion.withUnreportedAnswers(failure.body, answers), includesAnswers: true }
+        : failure
     if (assistants.success.length > 0) {
-      // Without a start boundary (e.g. a cursorless row restored on restart), avoid replaying the whole session.
-      const selected = startedSeq === undefined ? assistants.success.slice(-1) : assistants.success
-      return { status: "completed", body: SubagentCompletion.texts(selected) }
+      return answers
+        ? { status: "completed", body: answers, includesAnswers: true }
+        : { status: "completed", body: SubagentCompletion.NO_TEXT }
     }
     // An empty wake or control-only period has no result to report unless a Job promised one.
     if (mode === "background") return { status: "completed", body: SubagentCompletion.NO_TEXT }
@@ -286,15 +307,12 @@ export const make = (deps: Deps) => {
         }
         return
       }
-      const resolved =
-        options.outcome === "cancelled"
-          ? ({ status: "cancelled" as const, body: "Subagent cancelled" } as const)
-          : yield* resolveBody(
-              sessionID,
-              record.outcome,
-              record.startedSeq,
-              jobState.mode === "background" ? "background" : "none",
-            )
+      const resolved = yield* resolveBody(
+        sessionID,
+        options.outcome === "cancelled" ? { type: "interrupted", reason: "user" } : record.outcome,
+        record.startedSeq,
+        jobState.mode === "background" ? "background" : "none",
+      )
       if (!resolved) {
         held.delete(sessionID)
         if (jobState.mode === "background") yield* deps.jobs.completeBackground(jobState.notificationID)
@@ -538,7 +556,7 @@ export const make = (deps: Deps) => {
         const resolved = yield* resolveBody(
           sessionID,
           outcome,
-          cursor,
+          outcome.type === "succeeded" || priorHeld ? cursor : savedAfterSeq,
           member ? "background" : jobState.mode === "background" ? "background" : "none",
         )
         if (!resolved) return
@@ -555,7 +573,9 @@ export const make = (deps: Deps) => {
               }
         const report = buildReport(jobState, recovery, resolved)
         yield* deps.jobs.recordSubagentReport(report)
-        box.postCommit = { type: "deliver", report }
+        const retireCursor = resolved.includesAnswers && savedAfterSeq !== undefined && cursor === savedAfterSeq
+          ? job?.generation : undefined
+        box.postCommit = { type: "deliver", report, retireCursor }
       })
 
     const deliver = Effect.uninterruptible(
@@ -563,7 +583,9 @@ export const make = (deps: Deps) => {
         const current = box.postCommit
         if (current.type === "none") return Effect.void
         if (current.type === "cleanup") return deps.jobs.completeBackground(current.notificationID)
-        return deliverReport(current.report)
+        return (current.retireCursor === undefined
+          ? Effect.void : deps.jobs.retireSubagentCursor(sessionID, current.retireCursor)
+        ).pipe(Effect.andThen(deliverReport(current.report)))
       }),
     )
 

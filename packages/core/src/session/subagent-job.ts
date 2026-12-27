@@ -497,6 +497,7 @@ const make = Effect.gen(function* () {
         // The owning plugin's cancel marks its admissions before it stops the job. That caller already has the
         // outcome, so it is recorded on the Job and admission without a parent completion wake.
         let ownerCancelled = false
+        let unreportedAnswers: string | undefined
         if (recovery.pluginID !== undefined)
           yield* admissions.serialized(
             Effect.gen(function* () {
@@ -504,6 +505,7 @@ const make = Effect.gen(function* () {
               for (const entry of entries) {
                 if (entry.pluginID !== recovery.pluginID) continue
                 if (entry.ownerCancelled === true && info.status === "cancelled") ownerCancelled = true
+                unreportedAnswers ??= entry.unreportedAnswers
                 yield* admissions.put({ ...entry, status: info.status, output: info.output, error: info.error })
               }
             }),
@@ -518,6 +520,7 @@ const make = Effect.gen(function* () {
               : []
           const result = {
             ...info,
+            unreportedAnswers,
             recovery: member ? { ...recovery, completionMember: member, outstanding } : recovery,
           }
           if (member && info.notificationID) yield* jobs.updateCompletionSnapshot(info.notificationID, result.recovery)
@@ -549,6 +552,25 @@ const make = Effect.gen(function* () {
       ? (recovery.pluginID === undefined ? undefined : yield* current(recovery.childSessionID))
       : "generation" in existing ? existing : undefined
     const generation = recovery.generation ?? crypto.randomUUID()
+    const captureUnreportedAnswers = Effect.gen(function* () {
+      if (recovery.pluginID === undefined || recovery.completion !== "parent") return
+      const afterSeq = yield* jobs.subagentAfterSeq(recovery.childSessionID)
+      if (afterSeq === undefined) return
+      const entries = (yield* admissions.forChild(recovery.childSessionID, generation)).filter(
+        (entry) => entry.pluginID === recovery.pluginID,
+      )
+      if (!entries.some((entry) => entry.admissionID === recovery.admissionID && entry.start?.mode === "background"))
+        return
+      const result = yield* store.turnFinalAssistantsAfter({ sessionID: recovery.childSessionID, afterSeq })
+        .pipe(Effect.result)
+      if (result._tag === "Failure") return
+      const unreportedAnswers = SubagentCompletion.texts(result.success, "")
+      if (!unreportedAnswers) return
+      for (const entry of entries) yield* admissions.put({ ...entry, unreportedAnswers })
+      // The admission now owns these answers. Retire the cursor before a successor can use it.
+      const current = yield* jobs.currentGeneration(recovery.childSessionID, generation)
+      if (current) yield* jobs.retireSubagentCursor(recovery.childSessionID, current.generation)
+    })
     // A native follow-up during settlement needs a new job, but its wake must still be cancellable.
     // A forced resume after the old execution releases would revive work a stop already silenced.
     const settling = recovery.pluginID === undefined && promptID !== undefined && currentJob !== undefined &&
@@ -641,8 +663,10 @@ const make = Effect.gen(function* () {
                     limit: 20,
                   })
                   const assistant = messages.find((message) => message.type === "assistant")
-                  if (recovery.pluginID !== undefined && recoveryResult._tag === "Failure")
+                  if (recovery.pluginID !== undefined && recoveryResult._tag === "Failure") {
+                    yield* captureUnreportedAnswers
                     return Exit.fail(recoveryResult.failure)
+                  }
                   if (recoveryResult._tag === "Failure") {
                     const child = yield* sessions.get(recovery.childSessionID)
                     if (child.outcome === "failed") return Exit.fail(assistant?.error ?? recoveryResult.failure)
@@ -694,6 +718,8 @@ const make = Effect.gen(function* () {
                     if ((yield* execution.isActive(child.id)) || (yield* Deferred.isDone(started))) return undefined
                   }
                   ending.add(generation)
+                  if (resumeFailed || child.outcome === "failed" || child.outcome === "interrupted")
+                    yield* captureUnreportedAnswers
                   if (resumeFailed) return Exit.failCause(resumed.cause)
                   if (child.outcome === "failed" || child.outcome === "interrupted")
                     return Exit.fail(assistant?.error ?? new Error(`Subagent execution ${child.outcome}`))

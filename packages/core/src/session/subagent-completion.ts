@@ -9,6 +9,9 @@ import type { SessionSchema } from "./schema.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
+export const withUnreportedAnswers = (notice: string, answers?: string) =>
+  answers ? `${notice}\n\nUnreported answers:\n${answers}` : notice
+
 export type RunningBackgroundItem = SessionBackground.OutstandingItem
 
 /** A Session handle narrow enough for both Session.Service and SessionExecution to deliver a report. */
@@ -24,8 +27,8 @@ export interface SyntheticSession<E = never> {
   }) => Effect.Effect<unknown, E>
 }
 
-/** Joins the text of one or more assistant messages in order with a blank line, or NO_TEXT when none has text. */
-export function texts(messages: ReadonlyArray<SessionMessage.Info>) {
+/** Joins assistant text in order with a blank line, or returns the supplied fallback (default: NO_TEXT). */
+export function texts(messages: ReadonlyArray<SessionMessage.Info>, fallback = NO_TEXT) {
   return (
     messages
       .flatMap((message) =>
@@ -36,7 +39,7 @@ export function texts(messages: ReadonlyArray<SessionMessage.Info>) {
               .filter((text) => text.length > 0)
           : [],
       )
-      .join("\n\n") || NO_TEXT
+      .join("\n\n") || fallback
   )
 }
 
@@ -72,6 +75,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
     Partial<Pick<Job.Interface, "finishCompletionMember" | "completionMember">>,
   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
     recovery: Extract<Job.Recovery, { kind: "subagent" }>
+    unreportedAnswers?: string
   },
 ) {
   if (input.status === "running") return false
@@ -98,7 +102,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
     ...(group ? { resume: false, grouped: true } : {}),
     text: BackgroundResult.render(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${input.status}" description="${recovery.description}"`,
-      body,
+      input.status === "completed" ? body : withUnreportedAnswers(body, input.unreportedAnswers),
     ),
     metadata: {
       source: "subagent",

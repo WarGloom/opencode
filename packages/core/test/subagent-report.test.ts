@@ -309,7 +309,7 @@ describe("SubagentReport settlement", () => {
       yield* execution.awaitIdle(failed)
       const reports = yield* SessionInbox.list(database.db, parent)
       expect(text(reports[0])).toContain('state="error"')
-      expect(text(reports[0])).toContain("Disconnected")
+      expect(text(reports[0]).split("\n").slice(1, -1).join("\n")).toBe("Disconnected")
 
       yield* execution.resume(cancelled).pipe(Effect.forkIn(scope))
       yield* Deferred.await(started)
@@ -318,7 +318,7 @@ describe("SubagentReport settlement", () => {
       const afterCancel = yield* SessionInbox.list(database.db, parent)
       expect(afterCancel).toHaveLength(2)
       expect(text(afterCancel[1])).toContain('state="cancelled"')
-      expect(text(afterCancel[1])).toContain("Subagent cancelled")
+      expect(text(afterCancel[1]).split("\n").slice(1, -1).join("\n")).toBe("Subagent cancelled")
     }),
   )
 
@@ -582,7 +582,7 @@ describe("SubagentReport joined settlement", () => {
           })
           .run()
           .pipe(Effect.orDie)
-        yield* block("second-shell")
+        if (!undelivered) yield* block("second-shell")
         const old = stillSettling ? yield* jobs.get(child) : undefined
         if (stillSettling) expect(old?.status).toBe("running")
         yield* settle(20, "Later answer")
@@ -603,6 +603,13 @@ describe("SubagentReport joined settlement", () => {
         const last = text(reports.at(-1))
         expect(last).toContain("Later answer")
         expect(last.includes("Earlier answer")).toBe(undelivered)
+        if (undelivered) {
+          yield* settle(30, "Third answer")
+          const next = yield* inbox.list(parent)
+          expect(next).toHaveLength(2)
+          expect(text(next[1])).toContain("Third answer")
+          expect(text(next[1])).not.toContain("Earlier answer")
+        }
       }),
     )
   }
@@ -721,7 +728,7 @@ describe("SubagentReport joined settlement", () => {
       const reports = yield* SessionInbox.list(database.db, parent)
       expect(reports).toHaveLength(1)
       expect(text(reports[0])).toContain('state="cancelled"')
-      expect(text(reports[0])).toContain("Subagent cancelled")
+      expect(text(reports[0])).toContain("Subagent cancelled\n\nUnreported answers:\nWill be held")
       expect(text(reports[0])).not.toContain("Background work still running:")
       expect(yield* jobs.pendingBackground).toEqual([])
       expect(yield* jobs.get(shell.id)).toBeUndefined()
@@ -729,6 +736,69 @@ describe("SubagentReport joined settlement", () => {
       expect(yield* claimValue(database, child)).toBeNull()
     }),
   )
+
+  for (const outcome of ["error", "cancelled"] as const) {
+    it.effect(`includes held answers once when a wake ends in ${outcome}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const parent = sessionID("ses_held_wake_parent")
+        const child = sessionID("ses_held_wake_child")
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent, agent: "explore" })
+        const shell = yield* jobs.start({
+          id: "sh_held_wake",
+          type: "shell",
+          background: true,
+          run: Effect.never,
+          recovery: { kind: "shell", sessionID: child, shellID: "sh_held_wake", command: "bun test" },
+        })
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const waking = yield* Deferred.make<void>()
+        const reply = replies(database, child, "First answer", "Later answer")
+        let turns = 0
+        const context = yield* buildExecution(scope, (input) => {
+          if (input.sessionID !== child) return Effect.void
+          if (++turns !== 2) return reply(input)
+          return outcome === "error"
+            ? Effect.fail(
+                new AIError({
+                  reason: new AIError.Network({ message: "Disconnected", transport: "http", operation: "request" }),
+                }),
+              )
+            : Deferred.succeed(waking, undefined).pipe(Effect.andThen(Effect.never))
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+
+        yield* execution.wake(child)
+        yield* execution.awaitIdle(child)
+        expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+        yield* execution.wake(child)
+        if (outcome === "cancelled") {
+          yield* Deferred.await(waking)
+          expect(yield* execution.interrupt(child)).toBe(true)
+        }
+        yield* execution.awaitIdle(child)
+        yield* jobs.cancel(shell.id, { quiet: true })
+        const reports = yield* SessionInbox.list(database.db, parent)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toMatchObject({ payload: { metadata: { state: outcome } } })
+        expect(text(reports[0])).toContain(
+          outcome === "error"
+            ? "Disconnected\n\nUnreported answers:\nFirst answer"
+            : "Subagent cancelled\n\nUnreported answers:\nFirst answer",
+        )
+
+        yield* execution.wake(child)
+        yield* execution.awaitIdle(child)
+        const next = yield* SessionInbox.list(database.db, parent)
+        expect(next).toHaveLength(2)
+        expect(text(next[1])).toContain("Later answer")
+        expect(text(next[1])).not.toContain("First answer")
+      }),
+    )
+  }
 
   it.effect("teardown cancel of a held grandchild unblocks its held ancestor", () =>
     Effect.gen(function* () {

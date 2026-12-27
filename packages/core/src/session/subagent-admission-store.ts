@@ -73,6 +73,7 @@ export const Entry = Schema.Struct({
   start: Schema.optionalKey(Start),
   output: Schema.optionalKey(Schema.String),
   outputModel: Schema.optionalKey(Model.Ref),
+  unreportedAnswers: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(Schema.String),
   skills: Schema.optionalKey(Skills),
   // Revocation removes future team authority without rewriting the historical outcome.
