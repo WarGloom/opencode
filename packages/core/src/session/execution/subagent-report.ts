@@ -428,11 +428,11 @@ export const make = (deps: Deps) => {
     const priorHeld = held.get(sessionID)
     const initial = yield* deps.store.get(sessionID)
     const marker = initial ? CodeModeAgents.sessionMarker(sessionID, initial.metadata) : undefined
-    const liveJob = (yield* deps.jobs.get(sessionID))?.status === "running"
+    const job = yield* deps.jobs.currentGeneration(sessionID)
+    const liveJob = job?.running === true
     const reportEligible =
       initial?.parentID !== undefined && !Automation.isRunSession(sessionID) && (marker === undefined || liveJob)
-    const savedAfterSeq =
-      priorHeld === undefined && reportEligible ? yield* deps.jobs.subagentAfterSeq(sessionID) : undefined
+    const savedAfterSeq = reportEligible ? job?.unreportedAfterSeq : undefined
     if (shouldHoldOutcome(outcome) && reportEligible) {
       const startedSeq = priorHeld ? priorHeld.startedSeq : (savedAfterSeq ?? period?.startedSeq)
       const boundGeneration = period?.boundGeneration ?? priorHeld?.boundGeneration

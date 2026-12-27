@@ -495,6 +495,118 @@ describe("SubagentReport joined settlement", () => {
     }),
   )
 
+  for (const previous of ["host report", "host report still settling", "plugin result", "plugin error"] as const) {
+    it.effect(`starts a fresh hold after ${previous} without losing unreported text`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const inbox = yield* SessionInbox.Service
+        const store = yield* SessionStore.Service
+        const parent = sessionID("ses_repeat_parent")
+        const child = sessionID("ses_repeat_child")
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent, agent: "explore" })
+        const report = SubagentReport.make({
+          store,
+          jobs,
+          inbox,
+          poke: () => Effect.void,
+          draining: Effect.succeed(new Set()),
+          isActive: () => Effect.succeed(false),
+        })
+        const block = (id: string) =>
+          jobs.start({
+            id,
+            type: "shell",
+            recovery: { kind: "shell", sessionID: child, shellID: id, command: "hold" },
+            background: true,
+            run: Effect.never,
+          })
+        const settle = Effect.fnUntraced(function* (startedSeq: number, answer: string) {
+          report.started(child, { startedSeq })
+          yield* seedAssistant(database, child, startedSeq + 1, answer)
+          const settlement = yield* report.prepare(child, { type: "succeeded" })
+          yield* settlement.commit()
+          yield* settlement.deliver
+        })
+        const stillSettling = previous === "host report still settling"
+        const host = previous === "host report" || stillSettling
+        const undelivered = previous === "plugin error"
+        const releaseHost = yield* Deferred.make<void>()
+        if (host) {
+          if (stillSettling)
+            yield* jobs.start({
+              id: child,
+              type: "subagent",
+              recovery: recoveryFor(parent, child),
+              background: true,
+              run: Deferred.await(releaseHost).pipe(Effect.as("")),
+            })
+          yield* block("first-shell")
+          yield* settle(10, "Earlier answer")
+          yield* jobs.cancel("first-shell", { quiet: true })
+          yield* report.recheck(child)
+          expect((yield* inbox.list(parent)).map(text)).toEqual([expect.stringContaining("Earlier answer")])
+          if (!stillSettling) yield* jobs.wait({ id: child })
+        } else {
+          yield* seedAssistant(database, child, 11, "Earlier answer")
+          const job = yield* jobs.start({
+            id: child,
+            type: "subagent",
+            background: true,
+            recovery: { ...recoveryFor(parent, child), pluginID: "plugin", afterSeq: 10 },
+            run: undelivered ? Effect.fail(new Error("Earlier job failed")) : Effect.succeed("Earlier answer"),
+          })
+          const outcome = yield* jobs.wait({ id: child, generation: job.generation })
+          expect(outcome.info).toMatchObject(
+            undelivered ? { status: "error" } : { status: "completed", output: "Earlier answer" },
+          )
+          if (!job.notificationID) throw new Error("Missing plugin job notification")
+          yield* jobs.completeBackground(job.notificationID)
+        }
+        const idle = SessionMessage.Idle.make({
+          id: SessionMessage.ID.create(),
+          type: "idle",
+          outcome: "succeeded",
+          time: { created: DateTime.makeUnsafe(0) },
+        })
+        yield* database.db
+          .insert(SessionMessageTable)
+          .values({
+            id: idle.id,
+            session_id: child,
+            type: idle.type,
+            seq: 12,
+            time_created: 0,
+            data: encodeMessage(idle),
+          })
+          .run()
+          .pipe(Effect.orDie)
+        yield* block("second-shell")
+        const old = stillSettling ? yield* jobs.get(child) : undefined
+        if (stillSettling) expect(old?.status).toBe("running")
+        yield* settle(20, "Later answer")
+        if (stillSettling) {
+          const replacement = yield* jobs.get(child)
+          if (!replacement) throw new Error("Missing replacement job")
+          expect(replacement.generation).not.toBe(old?.generation)
+          expect(yield* jobs.pendingHold(child, replacement.generation)).toBeDefined()
+          expect((yield* jobs.pendingBackground).filter((job) => job.id === child)).toMatchObject([
+            { notificationID: replacement.notificationID, status: "running", recovery: { afterSeq: 20 } },
+          ])
+        }
+        yield* jobs.cancel("second-shell", { quiet: true })
+        yield* report.recheck(child)
+        const reports = yield* inbox.list(parent)
+        yield* Deferred.succeed(releaseHost, undefined)
+        expect(reports).toHaveLength(host ? 2 : 1)
+        const last = text(reports.at(-1))
+        expect(last).toContain("Later answer")
+        expect(last.includes("Earlier answer")).toBe(undelivered)
+      }),
+    )
+  }
+
   it.effect("reports immediately when only persistent shells are running", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

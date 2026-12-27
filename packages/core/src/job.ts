@@ -259,7 +259,7 @@ export interface Interface {
   readonly currentGeneration: (
     id: string,
     runGeneration?: string,
-  ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
+  ) => Effect.Effect<{ readonly generation: number; readonly running: boolean; readonly unreportedAfterSeq?: number } | undefined>
   readonly prepareSubagentReport: (
     id: string,
     boundGeneration?: number,
@@ -1048,7 +1048,18 @@ export const make = Effect.gen(function* () {
     function* (id, runGeneration) {
       const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
       if (!job || (runGeneration !== undefined && job.info.generation !== runGeneration)) return undefined
-      return { generation: job.generation, running: job.info.status === "running" && !job.settling }
+      const running = job.info.status === "running" && !job.settling
+      // A completed or settling job no longer sets the next report's boundary. Error and
+      // cancellation notices do not include earlier replies, so keep their cursor if available.
+      const afterSeq =
+        job.recovery?.kind === "subagent" && !job.settling && job.info.status !== "completed"
+          ? job.recovery.afterSeq
+          : undefined
+      return {
+        generation: job.generation,
+        running,
+        ...(afterSeq === undefined ? {} : { unreportedAfterSeq: afterSeq }),
+      }
     },
   )
 
