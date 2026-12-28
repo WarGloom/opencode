@@ -1,7 +1,7 @@
 import type { OpenCodeClient, OpenCodeEvent } from "@opencode/client"
 import { createClientConnection, createPersistentPtyClient } from "@opencode/client/solid"
 import { createGlobalEmitter } from "@solid-primitives/event-bus"
-import { onCleanup } from "solid-js"
+import { createSignal, onCleanup } from "solid-js"
 import { createSimpleContext } from "./helper"
 import { createMediaCache } from "../util/media"
 import { useLog } from "./log"
@@ -34,6 +34,10 @@ export const {
     let headers = props.headers
     let persistentPty = url ? createPersistentPtyClient(api, { url }) : undefined
     const media = createMediaCache(() => api)
+    // A lost connection alone does not prove a restart: a busy server drops the event stream too. The only proof this
+    // client has is a restart the user started here, which ends when the replacement service accepts the stream.
+    const [restarting, setRestarting] = createSignal(false)
+    events.on("server.connected", () => setRestarting(false))
 
     const connection = createClientConnection(api, {
       reconnectDelay: props.reconnectDelay,
@@ -77,7 +81,16 @@ export const {
       },
       connection,
       media,
-      restart: service?.restart,
+      restart: service
+        ? () => {
+            setRestarting(true)
+            return service.restart().catch((error) => {
+              setRestarting(false)
+              throw error
+            })
+          }
+        : undefined,
+      restarting,
     }
   },
 })

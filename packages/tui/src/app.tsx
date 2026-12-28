@@ -1546,7 +1546,7 @@ function App() {
         />
       </Show>
       <Show when={showReconnecting()}>
-        <Reconnecting managed={client.restart !== undefined} />
+        <Reconnecting managed={client.restart !== undefined} restarting={client.restarting()} />
       </Show>
       <MediaHost />
       <MigrationOverlay />

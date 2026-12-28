@@ -3212,3 +3212,46 @@ test.each([100])(
   15_000,
 )
 
+
+test("claims a service restart only after the user starts one", async () => {
+  const recovered = Promise.withResolvers<void>()
+  const restarted = Promise.withResolvers<void>()
+  let url = ""
+  let reconnects = 0
+  await using setup = await createAppFixture({
+    reconnectDelay: 10,
+    fetch: (request) => {
+      url = request.origin
+      return undefined
+    },
+    service: {
+      // The first outage is a stalled server: resolving it again takes until the server answers.
+      reconnect: async () => {
+        if (++reconnects === 1) await recovered.promise
+        else await restarted.promise
+        return { url }
+      },
+      restart: async () => {
+        setup.events.disconnect()
+        await restarted.promise
+      },
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("commands"))
+  // The overlay waits a second before it covers the app, so these waits need more passes than a plain render.
+  const overlay = { maxPasses: 600 }
+
+  setup.events.disconnect()
+  const stalled = await setup.waitForFrame((frame) => frame.includes("Server is not responding…"), overlay)
+  expect(stalled).not.toContain("Restarting service")
+  recovered.resolve()
+  await setup.waitForFrame((frame) => !frame.includes("Server is not responding"))
+
+  await setup.mockInput.typeText("/restart")
+  await setup.waitForFrame((frame) => frame.includes("Restart service"))
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes("Your session will resume automatically."), overlay)
+  restarted.resolve()
+  await setup.waitForFrame((frame) => !frame.includes("Your session will resume automatically."))
+})
