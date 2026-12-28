@@ -15304,6 +15304,8 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_threads: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_rows: Option<bool>,

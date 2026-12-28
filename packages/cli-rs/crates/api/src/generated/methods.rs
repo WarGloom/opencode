@@ -21,6 +21,7 @@ macro_rules! endpoint {
 
 impl Client {
     endpoint!(" `GET /api/info` (`info`)", server_info, server_info_call, json, ServerInfoOutput);
+    endpoint!(" `POST /api/drain` (`drain`)", server_drain, server_drain_call, json, ServerDrainOutput, input: ServerDrainInput);
     endpoint!(" `POST /api/pair` (`pair`)", server_pair, server_pair_call, json, ServerPairOutput);
     endpoint!(" `GET /auth/connect/:code` (`connect`)", server_connect, server_connect_call, json, ServerConnectOutput, input: ServerConnectInput);
     endpoint!(" `GET /api/location` (`get`)", location_get, location_get_call, json, LocationGetOutput, input: LocationGetInput);
@@ -72,7 +73,9 @@ impl Client {
     endpoint!(" `POST /api/experimental/session/:sessionID/side` (`side.create`)", experimental_session_side_create, experimental_session_side_create_call, data, ExperimentalSessionSideCreateOutput, input: ExperimentalSessionSideCreateInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/side` (`side.list`)", experimental_session_side_list, experimental_session_side_list_call, data, ExperimentalSessionSideListOutput, input: ExperimentalSessionSideListInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/side/metadata` (`side.metadata`)", experimental_session_side_metadata, experimental_session_side_metadata_call, data, ExperimentalSessionSideMetadataOutput, input: ExperimentalSessionSideMetadataInput);
-    endpoint!(" `POST /api/experimental/session/:sessionID/skill` (`skill`)", experimental_session_skill, experimental_session_skill_call, empty, (), input: ExperimentalSessionSkillInput);
+    endpoint!(" `POST /api/experimental/session/:sessionID/skill` (`skill`)", experimental_session_skill, experimental_session_skill_call, json, ExperimentalSessionSkillOutput, input: ExperimentalSessionSkillInput);
+    endpoint!(" `GET /api/experimental/session/:sessionID/skill/activation` (`skillActivations`)", experimental_session_skill_activations, experimental_session_skill_activations_call, json, ExperimentalSessionSkillActivationsOutput, input: ExperimentalSessionSkillActivationsInput);
+    endpoint!(" `GET /api/experimental/session/:sessionID/skill/activation/:skillID` (`skillActivation`)", experimental_session_skill_activation, experimental_session_skill_activation_call, json, ExperimentalSessionSkillActivationOutput, input: ExperimentalSessionSkillActivationInput);
     endpoint!(" `POST /api/experimental/session/:sessionID/wait` (`wait`)", experimental_session_wait, experimental_session_wait_call, empty, (), input: ExperimentalSessionWaitInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/context/usage` (`contextUsage`)", experimental_session_context_usage, experimental_session_context_usage_call, data, ExperimentalSessionContextUsageOutput, input: ExperimentalSessionContextUsageInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/context/raw` (`contextRaw`)", experimental_session_context_raw, experimental_session_context_raw_call, data, ExperimentalSessionContextRawOutput, input: ExperimentalSessionContextRawInput);

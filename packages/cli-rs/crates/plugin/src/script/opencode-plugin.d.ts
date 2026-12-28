@@ -1498,6 +1498,7 @@ declare module "opencode:plugin" {
       mcp_apps?: boolean
       sidebar_multi_select?: boolean
       side_threads?: boolean
+      idle_compaction?: boolean
       video_generate?: boolean | {
         model?: ConfigModelShort | {
           providerID: string
@@ -4120,6 +4121,19 @@ declare module "opencode:plugin" {
     revert: SessionRevert
   }>
 
+  export type SessionSearchResponse = {
+    status: "ready" | "building" | "off" | "failed" | "timeout"
+    progress?: {
+      processed: number
+      total: number
+    } | null
+    data: Array<{
+      session: SessionInfo
+      messageID: SessionMessageID
+      snippet: string
+    }>
+  }
+
   export type SessionShellEnded = _Event2<"session.shell.ended", {
     sessionID: SessionID
     shell: ShellInfo
@@ -5530,6 +5544,15 @@ declare module "opencode:plugin" {
           after?: number
           follow?: boolean
         }) => Promise<void>
+        search: (input?: {
+          limit?: number
+          parentID?: string
+          archived?: boolean
+          directory?: string
+          project?: string
+          subpath?: string
+          query?: string
+        }) => Promise<SessionSearchResponse>
         side: {
           create: (input: {
             sessionID: string

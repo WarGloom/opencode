@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "31328d57-9368-4733-a5fb-37f9ae814dda",
-  "prevIds": ["84cdee43-fdf1-4e5d-a919-5e126244029f"],
+  "id": "f2e9a818-28b1-4c64-8a67-85c0ce0b337b",
+  "prevIds": ["31328d57-9368-4733-a5fb-37f9ae814dda"],
   "ddl": [
     {
       "name": "account_state",
@@ -106,6 +106,10 @@
     },
     {
       "name": "session_asset",
+      "entityType": "tables"
+    },
+    {
+      "name": "session_child_preparation",
       "entityType": "tables"
     },
     {
@@ -2130,6 +2134,56 @@
       "autoincrement": false,
       "default": null,
       "generated": null,
+      "name": "admission_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "session_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "child_session_id",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "status",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "time_created",
+      "entityType": "columns",
+      "table": "session_child_preparation"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
       "name": "id",
       "entityType": "columns",
       "table": "session_inbox"
@@ -3106,6 +3160,17 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "nameExplicit": false,
+      "name": "fk_session_child_preparation_session_id_session_v2_id_fk",
+      "entityType": "fks",
+      "table": "session_child_preparation"
+    },
+    {
+      "columns": ["session_id"],
+      "tableTo": "session_v2",
+      "columnsTo": ["id"],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "nameExplicit": false,
       "name": "fk_session_inbox_session_id_session_v2_id_fk",
       "entityType": "fks",
       "table": "session_inbox"
@@ -3377,6 +3442,13 @@
       "nameExplicit": false,
       "name": "session_asset_pk",
       "table": "session_asset",
+      "entityType": "pks"
+    },
+    {
+      "columns": ["admission_id"],
+      "nameExplicit": false,
+      "name": "session_child_preparation_pk",
+      "table": "session_child_preparation",
       "entityType": "pks"
     },
     {
@@ -3662,6 +3734,72 @@
     {
       "columns": [
         {
+          "value": "json_extract(value, '$.status')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        },
+        {
+          "value": "json_extract(value, '$.childSessionID')",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_status_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(value, '$.parentSessionID')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        },
+        {
+          "value": "json_extract(value, '$.status')",
+          "isExpression": true
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_parent_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
+          "value": "json_extract(value, '$.childSessionID')",
+          "isExpression": true
+        },
+        {
+          "value": "json_extract(value, '$.generation')",
+          "isExpression": true
+        },
+        {
+          "value": "key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "key >= 'native-subagent:' AND key < 'native-subagent;' AND json_valid(value)",
+      "origin": "manual",
+      "name": "kv_native_admission_child_idx",
+      "entityType": "indexes",
+      "table": "kv"
+    },
+    {
+      "columns": [
+        {
           "value": "key",
           "isExpression": false
         }
@@ -3812,6 +3950,38 @@
       "name": "session_asset_blob_idx",
       "entityType": "indexes",
       "table": "session_asset"
+    },
+    {
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "status",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "name": "session_child_preparation_session_status_idx",
+      "entityType": "indexes",
+      "table": "session_child_preparation"
+    },
+    {
+      "columns": [
+        {
+          "value": "admission_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": "status = 'prepared'",
+      "origin": "manual",
+      "name": "session_child_preparation_unresolved_idx",
+      "entityType": "indexes",
+      "table": "session_child_preparation"
     },
     {
       "columns": [

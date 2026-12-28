@@ -6,6 +6,8 @@
 
 [1mFLAGS[0m
   [32m--drain[0m [2minteger[0m    First wait up to N seconds for model steps in flight to finish, starting no new one; if they do not, keep the server running and fail
+  [32m--handoff[0m          Hand terminals, shell commands and running Code Mode scripts to the next server; with --drain, wait only for model responses in flight
+  [32m--drain-report[0m     With --drain, print the model steps the drain waits for at each check
 
 [1mGLOBAL FLAGS[0m
   [32m--help[0m, [32m-h[0m                                                          Show help information
