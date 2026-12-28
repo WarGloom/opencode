@@ -446,6 +446,26 @@ describe("SessionInstructions", () => {
     }),
   )
 
+  it.live("does not retain instructions discovered through a symlink that leaves the Location", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const session = yield* Session.Service
+      const registry = yield* Tool.Service
+      const temporary = yield* tmpdirScoped()
+      yield* writeAgents(path.join(temporary.path, "AGENTS.md"), "linked-tree-marker")
+      yield* writeAgents(path.join(temporary.path, "notes.md"), "notes")
+      yield* Effect.promise(() => fs.symlink(temporary.path, path.join(location.directory, "linked"), "dir"))
+      const sessionID = (yield* session.create({
+        location: Location.Ref.make({ directory: location.directory }),
+      })).id
+
+      expect((yield* executeTool(registry, readCall(sessionID, "linked", "linked/notes.md"))).status).toBe("completed")
+      expect((yield* synthetics(sessionID)).map((message) => message.metadata)).toEqual([
+        { instruction: { paths: [path.join(location.directory, "linked", "AGENTS.md")] } },
+      ])
+    }),
+  )
+
   it.live("applies Location-relative read denies after adoption through a symlink alias", () =>
     Effect.gen(function* () {
       const location = yield* Location.Service

@@ -1450,6 +1450,17 @@ idleTests.effect("idle compaction cancels the pending request on activity", () =
   }),
 )
 
+idleTests.effect("idle compaction cancels the pending request when the session is interrupted", () =>
+  Effect.gen(function* () {
+    const { compaction, context, prepare } = yield* idleFixture()
+    yield* prepare()
+    yield* TestClock.adjust("30 seconds")
+    yield* compaction.cancel(context.session.id)
+    yield* TestClock.adjust("1 minute")
+    expect(requests).toHaveLength(0)
+  }),
+)
+
 idleTests.effect("idle compaction skips prompts below 200k input tokens", () =>
   Effect.gen(function* () {
     const { prepare } = yield* idleFixture(199_999)

@@ -15,6 +15,7 @@ import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSearch } from "@opencode/core/session/search"
 import { SessionSearchIndex } from "@opencode/core/session/search-index"
+import { SessionSide } from "@opencode/core/session/side"
 import { SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "./lib/effect"
@@ -417,6 +418,14 @@ describe("SessionSearch", () => {
       yield* addMessages("child", [user("c1", "walrus migration")])
       yield* addMessages("archived", [user("d1", "walrus migration")])
       yield* addMessages("elsewhere", [user("e1", "walrus migration")])
+      yield* addSession({ id: "side", updated: NOW + DAY })
+      yield* addMessages("side", [user("f1", "walrus migration")])
+      yield* db
+        .update(SessionTable)
+        .set({ fork_session_id: ses("new"), metadata: SessionSide.writeStored(null, true) })
+        .where(eq(SessionTable.id, ses("side")))
+        .run()
+        .pipe(Effect.orDie)
       yield* db
         .update(SessionTable)
         .set({ time_archived: NOW })
