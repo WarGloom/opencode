@@ -390,7 +390,7 @@ export function Session(props: {
     const current = session()
     if (!current?.parentID) return []
     const usage = contextUsage(messages(), models(), current.revert?.messageID)
-    const cost = data.session.cost(route.sessionID)
+    const cost = data.session.cost(currentSessionID())
     return [
       usage ? formatContextUsage(usage.tokens, usage.percent) : undefined,
       cost > 0 ? money.format(cost) : undefined,
@@ -2153,7 +2153,7 @@ export function Session(props: {
                   )}
                 </For>
                 <BackgroundToolHint messages={messages()} />
-                <WaitingJobs sessionID={route.sessionID} />
+                <WaitingJobs sessionID={currentSessionID()} />
                 <Show when={session()?.revert?.messageID}>
                   <RevertMessage
                     count={messagesFromRevert().filter((message) => message.type === "user").length}
