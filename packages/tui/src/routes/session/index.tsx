@@ -474,7 +474,6 @@ export function Session(props: {
     ),
   )
 
-  // Descendant requests can start once the root session is ready, without waiting for older history.
   createEffect(
     on([mainSessionID, () => client.connection.status()], ([main, status]) => {
       if (status !== "connected" || !main || data.session.get(main)) return
@@ -482,6 +481,7 @@ export function Session(props: {
     }),
   )
 
+  // Descendant requests can start once the root session is ready, without waiting for older history.
   createEffect(
     on(
       [descendantSessionIDs, () => client.connection.status(), synced],
