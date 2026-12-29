@@ -352,6 +352,36 @@ const layer = Layer.effect(
       let retryAttempt: number | undefined
       let compactedSinceStep = false
       let compactionVetoed = false
+      const compactOverflow = (rejected: SessionContext.Loaded, estimate?: SessionCompaction.Estimate) =>
+        Effect.suspend(() =>
+          recoverOverflow
+            ? compaction
+                .compact({
+                  reason: "overflow",
+                  context: rejected,
+                  estimate,
+                  onApplied: (applied) =>
+                    continueAfterCompaction(rejected, applied).pipe(
+                      Effect.tap((enabled) => Effect.sync(() => (compactionVetoed = !enabled))),
+                      Effect.asVoid,
+                    ),
+                })
+                .pipe(
+                  Effect.map((result) =>
+                    result.status === "failed"
+                      ? { ...result.error, kind: "compaction" as const }
+                      : result.status === "completed",
+                  ),
+                )
+            : Effect.succeed(false),
+        )
+      const continueCompacted = Effect.sync(() => {
+        recoverOverflow = false
+        mediaLimits.clearSession(sessionID)
+        assistantMessageID = SessionMessage.ID.create()
+        compactedSinceStep = true
+        if (compactionVetoed) return "compaction-vetoed" as const
+      })
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const checked =
@@ -497,26 +527,7 @@ const layer = Layer.effect(
                 },
               }),
             recoverContinuation,
-            recoverOverflow: Effect.suspend(() =>
-              recoverOverflow
-                ? compaction
-                    .compact({
-                      reason: "overflow",
-                      context: loaded,
-                      estimate,
-                      onApplied: (applied) =>
-                        continueAfterCompaction(loaded, applied).pipe(
-                          Effect.tap((enabled) => Effect.sync(() => (compactionVetoed = !enabled))),
-                          Effect.asVoid,
-                        ),
-                    })
-                    .pipe(
-                      Effect.map((result) =>
-                        result.status === "failed" ? { ...result.error, kind: "compaction" as const } : result.status === "completed",
-                      ),
-                    )
-                : Effect.succeed(false),
-            ),
+            recoverOverflow: compactOverflow(loaded, estimate),
             recoverMedia: (failure, request) =>
               Effect.sync(() => {
                 if (mediaRecoveries <= 0) return false
@@ -660,12 +671,14 @@ const layer = Layer.effect(
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_EMPTY_RESPONSE })
             assistantMessageID = SessionMessage.ID.create()
           }),
-          Compacted: Effect.fnUntraced(function* () {
-            recoverOverflow = false
-            mediaLimits.clearSession(sessionID)
-            assistantMessageID = SessionMessage.ID.create()
-            compactedSinceStep = true
-            if (compactionVetoed) return "compaction-vetoed" as const
+          Compacted: () => continueCompacted,
+          Overflowed: Effect.fnUntraced(function* (outcome) {
+            // Reload, so the summary covers the response that just failed and the tool calls it finished.
+            const current = yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load))
+            const compacted = yield* compactOverflow(current)
+            if (compacted === false) return yield* outcome.failure
+            if (compacted !== true) return yield* new StepFailedError({ error: compacted })
+            return yield* continueCompacted
           }),
           TrimMedia: Effect.fnUntraced(function* () {
             mediaRecoveries--

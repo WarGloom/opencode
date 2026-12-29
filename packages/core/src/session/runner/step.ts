@@ -34,6 +34,8 @@ export type Outcome = Data.TaggedEnum<{
   }
   RecoverFull: {}
   Compacted: {}
+  /** The provider rejected the context as too long after the response had begun. The partial response is settled. */
+  Overflowed: { readonly failure: AIError }
   TrimMedia: {}
   RequireSignature: {}
   OutputLimit: { readonly needsContinuation: boolean }
@@ -70,7 +72,7 @@ interface Input {
   readonly endsTurnTool?: string
   /** Final step of the agent's step allowance: refuse other tool calls and end the turn. */
   readonly lastStep?: boolean
-  /** The runner owns compaction policy; the attempt invokes it only before durable output. */
+  /** The runner owns compaction policy; the attempt invokes it only before output, and returns `Overflowed` after. */
   readonly recoverOverflow: Effect.Effect<boolean | SessionError.Error>
   /** Tightens learned media bounds after a media-limit or payload-too-large rejection before durable output. */
   readonly recoverMedia?: (failure: AIError, request: LLMRequest) => Effect.Effect<boolean>
@@ -280,18 +282,18 @@ export const make = Effect.gen(function* () {
           return Outcome.TrimMedia()
         }
 
-        const overflow =
-          !recorded.outputStarted &&
+        const tooLong =
           streamFailure instanceof AIError &&
           (streamFailure.reason._tag === "ContextOverflow" || streamFailure.reason._tag === "PayloadTooLarge")
-            ? yield* restore(input.recoverOverflow)
-            : false
+            ? streamFailure
+            : undefined
+        const overflow = tooLong && !recorded.outputStarted ? yield* restore(input.recoverOverflow) : false
         if (overflow === true) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,
             model: input.model.ref,
-            kind: streamFailure && legacyNames(streamFailure.reason).kind,
-            message: streamFailure?.message,
+            kind: tooLong && legacyNames(tooLong.reason).kind,
+            message: tooLong?.message,
           })
           return Outcome.Compacted()
         }
@@ -443,6 +445,11 @@ export const make = Effect.gen(function* () {
 
         if (llmError && retry?.retry && tools.interactions.length === 0 && !tools.interrupted)
           return Outcome.Retry({ error: llmError, decision: retry, freshAssistant: true })
+
+        // The model answered before a later provider call of this step overflowed. The response is settled above, so the
+        // runner can compact it with the rest. A delivered final result is not asked for twice.
+        if (tooLong && recorded.outputStarted && tools.interactions.length === 0 && !tools.interrupted && !endsTurn)
+          return Outcome.Overflowed({ failure: tooLong })
 
         if (overflowError) return yield* new StepFailedError({ error: overflowError })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)

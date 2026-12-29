@@ -7902,15 +7902,87 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("does not recover context overflow after durable assistant output", function* (s) {
-    yield* s.llm.push(
-      TestLLM.failAfter(
-        contextOverflow("prompt too long"),
-        StreamEvent.textStart({ id: "text-partial" }),
-        StreamEvent.textDelta({ id: "text-partial", text: "Partial" }),
-        StreamEvent.textEnd({ id: "text-partial" }),
-      ),
+  const overflowAfterOutput = (...events: StreamEvent[]) =>
+    TestLLM.failAfter(
+      contextOverflow("prompt too long"),
+      StreamEvent.textStart({ id: "text-partial" }),
+      StreamEvent.textDelta({ id: "text-partial", text: "Partial" }),
+      StreamEvent.textEnd({ id: "text-partial" }),
+      ...events,
     )
+
+  scenario("compacts and continues after a context overflow that follows visible output", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.llm.push(
+      overflowAfterOutput(
+        StreamEvent.toolCall({ id: "call-finished", name: "echo", input: { text: "once" } }),
+        StreamEvent.toolInputStart({ id: "call-partial", name: "echo" }),
+        StreamEvent.toolInputDelta({ id: "call-partial", name: "echo", text: '{"text":"never' }),
+      ),
+      TestLLM.text("## Objective\n- Recover after output", "text-summary"),
+      TestLLM.text("Recovered", "text-recovered"),
+    )
+    yield* s.runPrompt("Overflow after output")
+
+    expect(s.requests).toHaveLength(3)
+    expect(s.executions).toEqual(["once"])
+    // The checkpoint carries the response that failed, so the model neither repeats its text nor its tool call.
+    const checkpoint = userTexts(s.requests[2]).join("\n")
+    expect(checkpoint).toContain("- Recover after output")
+    expect(checkpoint.split("[Assistant]: Partial")).toHaveLength(2)
+    expect(checkpoint).toContain('[Assistant tool call]: echo({"text":"once"})')
+    expect(checkpoint).toContain("[Tool result]:")
+    expect(yield* s.context).toMatchObject([
+      { type: "compaction", status: "completed" },
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+    ])
+    const { db } = yield* Database.Service
+    const failed = yield* db
+      .select({ data: EventTable.data })
+      .from(EventTable)
+      .where(and(eq(EventTable.aggregate_id, sessionID), eq(EventTable.type, "session.step.failed.1")))
+      .all()
+      .pipe(Effect.orDie)
+    expect(failed).toMatchObject([{ data: { error: { message: "prompt too long" } } }])
+  })
+
+  scenario("stops when the context overflows again after output and one compaction", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.llm.push(
+      overflowAfterOutput(),
+      TestLLM.text("## Objective\n- Recover once", "text-summary"),
+      overflowAfterOutput(),
+    )
+    expect((yield* s.runPrompt("Overflow twice").pipe(Effect.flip)).message).toBe("prompt too long")
+
+    expect(s.requests).toHaveLength(3)
+    expect(yield* s.context).toMatchObject([
+      { type: "compaction", status: "completed" },
+      Expected.assistant({ finish: "error", error: { message: "prompt too long" } }, [Expected.text("Partial")]),
+    ])
+  })
+
+  scenario("fails with the compaction error when the summary after output fails", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.llm.push(
+      overflowAfterOutput(),
+      TestLLM.failAfter(providerRejected({ message: "summary unavailable" })),
+    )
+    expect(yield* s.runPrompt("Overflow after output").pipe(Effect.flip)).toMatchObject({
+      error: { message: "summary unavailable", kind: "compaction" },
+    })
+
+    expect(s.requests).toHaveLength(2)
+    expect((yield* s.context).slice(-2)).toMatchObject([
+      Expected.assistant({ finish: "error", error: { message: "prompt too long" } }, [Expected.text("Partial")]),
+      { type: "compaction", status: "failed" },
+    ])
+  })
+
+  scenario("keeps the overflow error after output when automatic compaction is disabled", function* (s) {
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((draft) => draft.configure({ auto: false }))
+    yield* s.llm.push(overflowAfterOutput())
     expect((yield* s.runPrompt("Fail after output").pipe(Effect.flip)).message).toBe("prompt too long")
 
     expect(s.requests).toHaveLength(1)

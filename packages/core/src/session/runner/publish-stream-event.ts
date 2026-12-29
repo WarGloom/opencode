@@ -71,7 +71,7 @@ const INPUT_FAILURES = {
 
 /** Immutable fold of the durable facts a step's writer has recorded so far. */
 export interface StepRecord {
-  /** The model produced visible output this attempt, which bars transparent retries and overflow recovery. */
+  /** The model produced visible output this attempt, which bars recovery that discards the attempt. */
   readonly outputStarted: boolean
   /** The model produced non-whitespace text or at least one tool call in this step. */
   readonly hasVisibleOutput: boolean
