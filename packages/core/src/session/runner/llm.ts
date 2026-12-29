@@ -673,7 +673,8 @@ const layer = Layer.effect(
           }),
           Compacted: () => continueCompacted,
           Overflowed: Effect.fnUntraced(function* (outcome) {
-            // Reload, so the summary covers the response that just failed and the tool calls it finished.
+            // Reload, so compaction sees the response that just failed. The summary request holds it up to its last
+            // finished local tool call; text after that call only survives in the tail kept beside the summary.
             const current = yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load))
             const compacted = yield* compactOverflow(current)
             if (compacted === false) return yield* outcome.failure
