@@ -712,7 +712,12 @@ const make = Effect.gen(function* () {
                     )
                     // Keep the generation open until the job notifier wakes the child. Include finished jobs
                     // whose notice is not yet admitted; the notifier consumes the row only after waking.
-                    if (outstanding) return { held: child, assistantID: assistant?.id }
+                    if (outstanding)
+                      return {
+                        held: child,
+                        assistantID: assistant?.id,
+                        hold: yield* jobs.pendingHold(child.id, generation),
+                      }
                     const hold = yield* jobs.pendingHold(child.id, generation)
                     if (hold) return { hold }
                     if ((yield* execution.isActive(child.id)) || (yield* Deferred.isDone(started))) return undefined
@@ -756,23 +761,28 @@ const make = Effect.gen(function* () {
                   return Exit.succeed("")
                 }),
               )
-              if (result && typeof result !== "string" && "hold" in result && result.hold !== undefined) {
-                // Stay open to follow-ups while a descendant blocks completion. Re-read the outcome
-                // after the next drain or a release without a new drain (for example, inbox cancellation).
-                yield* Effect.raceFirst(result.hold, Deferred.await(started))
+              if (result === "await-start") {
+                yield* Deferred.await(started)
                 return undefined
               }
-              if (result === "await-start" || (result && "held" in result)) {
-                if (result !== "await-start")
-                  yield* noticeWhileHeld({
-                    child: result.held,
-                    parentID: recovery.parentSessionID,
-                    assistantID: result.assistantID,
-                    since,
-                    started,
-                    scope: noticeScope,
-                  }).pipe(Effect.ignoreCause({ log: "Warn", message: "Failed to send held subagent job notices" }))
-                yield* Deferred.await(started)
+              if (result && "held" in result && result.held !== undefined) {
+                yield* noticeWhileHeld({
+                  child: result.held,
+                  parentID: recovery.parentSessionID,
+                  assistantID: result.assistantID,
+                  since,
+                  started,
+                  scope: noticeScope,
+                }).pipe(Effect.ignoreCause({ log: "Warn", message: "Failed to send held subagent job notices" }))
+                yield* result.hold !== undefined
+                  ? Effect.raceFirst(result.hold, Deferred.await(started))
+                  : Deferred.await(started)
+                return undefined
+              }
+              if (result && "hold" in result) {
+                // Stay open to follow-ups while a descendant blocks completion. Re-read the outcome
+                // after the next drain or a release without a new drain (for example, inbox cancellation).
+                if (result.hold !== undefined) yield* Effect.raceFirst(result.hold, Deferred.await(started))
                 return undefined
               }
               return result

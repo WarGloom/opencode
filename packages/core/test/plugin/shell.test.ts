@@ -2,6 +2,9 @@ import { expect } from "bun:test"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginPromise } from "@opencode/core/plugin/promise"
+import { Job } from "@opencode/core/job"
+import { Location } from "@opencode/core/location"
+import { Session } from "@opencode/core/session"
 import { Shell } from "@opencode/core/shell"
 import { Shell as ShellSchema } from "@opencode/schema/shell"
 import { Deferred, Effect, Layer } from "effect"
@@ -35,6 +38,14 @@ const shellLayer = Layer.mock(Shell.Service, {
   get: find,
   output: (id, input) =>
     find(id).pipe(Effect.as({ output: "tail", cursor: (input?.cursor ?? 0) + 4, size: 10, truncated: false })),
+  stop: (id, reason) =>
+    find(id).pipe(
+      Effect.map((current) => {
+        const stopped: ShellSchema.Info = { ...current, status: reason, time: { ...current.time, completed: 2 } }
+        known.set(id, stopped)
+        return stopped
+      }),
+    ),
   remove: (id) => find(id).pipe(Effect.map(() => void known.delete(id))),
   handoffPrepared: () => false,
   pendingRecovery: () => inventory && Deferred.await(inventory),
@@ -85,5 +96,74 @@ it.live("a plugin read waits for the daemon's inventory instead of reporting a r
         expect((await reading).data.command).toBe("inherited")
       },
     }).effect(yield* PluginHost.make(plugins, "test"))
+  }),
+)
+
+it.live("tracks shells with safe labels, handles fast exits, and releases quietly on remove", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const location = yield* Location.Service
+    const sessions = yield* Session.Service
+    const jobs = yield* Job.Service
+    const session = yield* sessions.create({ location: { directory: location.directory } })
+    const settled: string[] = []
+    yield* Effect.acquireRelease(
+      jobs.onSettled((item) => Effect.sync(() => void settled.push(item.id))),
+      (unsubscribe) => unsubscribe,
+    )
+    const normalID = ShellSchema.ID.create()
+    known.set(normalID, info(normalID, { command: "normal shell" }))
+    yield* jobs.start({
+      id: normalID,
+      type: "shell",
+      title: "normal shell",
+      recovery: { kind: "shell", sessionID: session.id, shellID: normalID, command: "normal shell" },
+      background: true,
+      run: Effect.never,
+    })
+
+    yield* PluginPromise.fromPromise({
+      id: "test.shell-track",
+      async setup(ctx) {
+        const { data: live } = await ctx.shell.create({
+          command: "SECRET=token run-monitor --raw",
+          metadata: { tag: "a" },
+        })
+        await ctx.shell.track({ id: live.id, sessionID: session.id, label: "watch build" })
+        // Idempotent re-track must keep the single durable row.
+        await ctx.shell.track({ id: live.id, sessionID: session.id, label: "watch build" })
+        const pendingBefore = await Effect.runPromise(jobs.pendingBackground)
+        const trackedRows = pendingBefore.filter((row) => row.id === live.id)
+        expect(trackedRows).toHaveLength(1)
+        const listed = (await Effect.runPromise(jobs.backgroundJobs)).find((item) => item.id === live.id)
+        expect(listed).toMatchObject({ kind: "shell", sessionID: session.id, title: "watch build", command: "watch build" })
+        expect(JSON.stringify(listed)).not.toContain("SECRET=token")
+
+        await ctx.shell.remove({ id: live.id })
+        expect((await Effect.runPromise(jobs.unacknowledgedBackground)).some((item) => item.id === live.id)).toBe(false)
+        expect((await Effect.runPromise(jobs.pendingBackground)).some((item) => item.id === live.id)).toBe(false)
+        expect(settled).toContain(live.id)
+
+        // Fast exit: shell already exited before track, then disappears before remove.
+        const { data: fast } = await ctx.shell.create({ command: "echo done" })
+        known.set(fast.id as ShellSchema.ID, {
+          ...known.get(fast.id as ShellSchema.ID)!,
+          status: "exited",
+          exit: 0,
+          time: { started: 1, completed: 2 },
+        })
+        await ctx.shell.track({ id: fast.id, sessionID: session.id, label: "fast check" })
+        expect((await Effect.runPromise(jobs.unacknowledgedBackground)).some((item) => item.id === fast.id)).toBe(true)
+        known.delete(fast.id as ShellSchema.ID)
+        await ctx.shell.remove({ id: fast.id })
+        expect((await Effect.runPromise(jobs.unacknowledgedBackground)).some((item) => item.id === fast.id)).toBe(false)
+        expect(settled).toContain(fast.id)
+
+        // Normal non-managed shell jobs remain untouched by ctx.shell.remove.
+        await ctx.shell.remove({ id: normalID })
+        expect((await Effect.runPromise(jobs.unacknowledgedBackground)).some((item) => item.id === normalID)).toBe(true)
+      },
+    }).effect(yield* PluginHost.make(plugins, "test"))
+    yield* jobs.cancel(normalID, { quiet: true })
   }),
 )

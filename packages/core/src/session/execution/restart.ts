@@ -1,6 +1,6 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cause, Context, Deferred, Duration, Effect, Exit, Layer, Option, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -64,9 +64,16 @@ export interface Options {
    * never accumulate: the budget is per-turn, not per-session.
    */
   readonly maxAttempts?: number
+  readonly managedShellRestoreGrace?: Duration.Input
 }
 
 const DEFAULT_MAX_ATTEMPTS = 10
+const DEFAULT_MANAGED_SHELL_RESTORE_GRACE = Duration.seconds(30)
+
+export const ManagedShellRestoreGrace = Context.Reference<Duration.Input>(
+  "@opencode/SessionRestart/ManagedShellRestoreGrace",
+  { defaultValue: () => DEFAULT_MANAGED_SHELL_RESTORE_GRACE },
+)
 
 type Notices = {
   // `"codemode"` marks a Code Mode notice with host-assigned provenance; see `SessionSynthetic.make`.
@@ -153,6 +160,7 @@ export const layer = (options?: Options) =>
       const db = (yield* Database.Service).db
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+      const managedShellRestoreGrace = options?.managedShellRestoreGrace ?? (yield* ManagedShellRestoreGrace)
 
       const { stopTree } = SessionStopTree.make(sessions, jobs)
 
@@ -888,6 +896,75 @@ export const layer = (options?: Options) =>
         )
       })
 
+      const recoverManagedShellJob = Effect.fnUntraced(function* (
+        background: Job.Background,
+        recovery: Extract<Job.Recovery, { kind: "shell" }>,
+      ) {
+        const id = recovery.shellID
+        if (background.status !== "running" || !Schema.is(ID)(id)) {
+          yield* jobs.releaseManagedShell(background.id)
+          return
+        }
+        const session = yield* store.get(recovery.sessionID)
+        if (!session) {
+          yield* jobs.releaseManagedShell(background.id)
+          return
+        }
+        const optional = <I, S>(service: Context.Service<I, S>) =>
+          Effect.map(Effect.serviceOption(service), Option.getOrUndefined)
+        const services = yield* Effect.all([optional(Shell.Service), optional(Plugin.Service)]).pipe(
+          instances.provide(session),
+          Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed([undefined, undefined] as const)),
+        )
+        const shell = services[0]
+        const plugins = services[1]
+        if (!shell) {
+          yield* jobs.releaseManagedShell(background.id)
+          return
+        }
+        const attach = Effect.gen(function* () {
+          const info = yield* shell.get(id).pipe(Effect.option)
+          if (Option.isNone(info)) {
+            yield* jobs.releaseManagedShell(background.id)
+            return
+          }
+          const rehydrated = yield* jobs.rehydrateManagedShell({
+            id,
+            sessionID: recovery.sessionID,
+            label: recovery.command,
+            notificationID: background.notificationID,
+            cancel: Effect.suspend(() => shell.stop(id, "killed")).pipe(Effect.ignore),
+          })
+          if (!rehydrated) return
+          const awaitPlugins = plugins?.awaitActivation ?? Effect.void
+          const waitForClaim = awaitPlugins.pipe(
+            Effect.andThen(
+              Effect.raceFirst(
+                Deferred.await(rehydrated.claimed).pipe(Effect.as(true)),
+                Effect.sleep(managedShellRestoreGrace).pipe(Effect.as(false)),
+              ),
+            ),
+            Effect.flatMap((claimed) =>
+              claimed ? Effect.void : jobs.cancelUnclaimedManagedShell(id, rehydrated.generation).pipe(Effect.asVoid),
+            ),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Failed to settle unclaimed managed shell after restart", {
+                    id,
+                    sessionID: recovery.sessionID,
+                    cause,
+                  }).pipe(Effect.asVoid),
+            ),
+          )
+          yield* Effect.forkIn(waitForClaim, scope, { startImmediately: true })
+        })
+        yield* shell.awaitRecovery ?? Effect.void
+        const pending = shell.pendingRecovery?.()
+        if (pending) return yield* shell.watch(pending.pipe(Effect.andThen(attach)))
+        yield* attach
+      })
+
       // A shell job the previous server left running is watched again if its command is still known (running or
       // finished during the restart); otherwise it is reported as lost.
       const recoverShellJob = Effect.fnUntraced(function* (
@@ -896,6 +973,7 @@ export const layer = (options?: Options) =>
         notices: Notices,
         reattached: Set<string>,
       ) {
+        if (recovery.managed === true) return yield* recoverManagedShellJob(background, recovery)
         const shell = background.status === "running" ? yield* shellOf(recovery.sessionID) : undefined
         const id = recovery.shellID
         if (!shell || !Schema.is(ID)(id)) return yield* recoverToolJob(background, recovery, notices)

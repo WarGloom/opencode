@@ -17,6 +17,7 @@ const Shell = Schema.Struct({
   shellID: Schema.String,
   command: Schema.String,
   ...ShellPersistent.fields,
+  managed: Schema.optionalKey(Schema.Boolean),
 })
 const Image = Schema.Struct({
   kind: Schema.Literal("image"),

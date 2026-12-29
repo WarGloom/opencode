@@ -34,10 +34,13 @@ import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SubagentAdmissionStore } from "@opencode/core/session/subagent-admission-store"
+import { Shell } from "@opencode/core/shell"
+import { Shell as ShellSchema } from "@opencode/schema/shell"
 import { Tool } from "@opencode/core/tool"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Context, DateTime, Deferred, Effect, Exit, Layer, Option, Schema, Scope } from "effect"
+import { TestClock } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
@@ -70,6 +73,7 @@ describe("held subagent restart recovery", () => {
     drains: SessionID[] = [],
     flagOverrides?: string,
     resumeScript?: Effect.Effect<Tool.NormalizedResult, Tool.Error>,
+    shell?: Layer.Layer<Shell.Service>,
   ) =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -170,6 +174,7 @@ describe("held subagent restart recovery", () => {
               plugin,
               sessionContext,
               output,
+              ...(shell === undefined ? [] : [shell]),
             ) as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
         ),
       )
@@ -734,6 +739,248 @@ describe("held subagent restart recovery", () => {
       expect(drains).not.toContain(child)
       expect(yield* claimValue(database, child)).toBeNull()
       expect(yield* jobRows(database, child)).toEqual([])
+    }),
+  )
+
+  const seedManagedShellRow = (
+    database: Database.Service["Service"],
+    input: {
+      readonly sessionID: SessionID
+      readonly shellID: ShellSchema.ID
+      readonly label: string
+      readonly notificationID: SessionMessage.ID
+    },
+  ) =>
+    database.db
+      .insert(JobTable)
+      .values({
+        notification_id: input.notificationID,
+        id: input.shellID,
+        session_id: input.sessionID,
+        child_session_id: null,
+        kind: "shell",
+        title: input.label,
+        status: "running",
+        output: null,
+        error: null,
+        recovery: {
+          kind: "shell",
+          sessionID: input.sessionID,
+          shellID: input.shellID,
+          command: input.label,
+          managed: true,
+        },
+        time_created: 100,
+        time_updated: 100,
+      })
+      .run()
+      .pipe(Effect.orDie)
+
+  const mockShellLayer = (shells: Map<ShellSchema.ID, ShellSchema.Info>, stopped: ShellSchema.ID[] = []) =>
+    Layer.mock(Shell.Service, {
+      get: (id) =>
+        Effect.suspend(() => {
+          const info = shells.get(id)
+          return info ? Effect.succeed(info) : Effect.fail(new Shell.NotFoundError({ id }))
+        }),
+      stop: (id, reason) =>
+        Effect.suspend(() => {
+          stopped.push(id)
+          const info = shells.get(id)
+          if (!info) return Effect.fail(new Shell.NotFoundError({ id }))
+          const next: ShellSchema.Info = { ...info, status: reason, time: { ...info.time, completed: 2 } }
+          shells.set(id, next)
+          return Effect.succeed(next)
+        }),
+      awaitRecovery: Effect.void,
+      pendingRecovery: () => undefined,
+      handoffPrepared: () => false,
+      watch: (effect) => Effect.forkDetach(effect.pipe(Effect.ignore)).pipe(Effect.asVoid),
+    })
+
+  it.effect("holds a subagent across restart for a surviving managed shell until quietly released without leaking output", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_restart_managed_parent")
+      const child = sessionID("ses_restart_managed_child")
+      const shellID = ShellSchema.ID.create()
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Held managed" })
+      yield* seedAssistant(database, child, 2, "Waiting on monitor")
+      yield* seedSubagentRow(database, {
+        parent,
+        child,
+        notificationID: SessionMessage.ID.create(),
+        status: "running",
+        description: "Held managed",
+        timeCreated: 100,
+      })
+      yield* seedManagedShellRow(database, {
+        sessionID: child,
+        shellID,
+        label: "watch build",
+        notificationID: SessionMessage.ID.create(),
+      })
+
+      const shells = new Map<ShellSchema.ID, ShellSchema.Info>([
+        [
+          shellID,
+          {
+            id: shellID,
+            status: "exited",
+            exit: 0,
+            command: "SECRET=token raw-cmd",
+            cwd: "/work",
+            shell: "/bin/sh",
+            file: "/tmp/out",
+            metadata: {},
+            time: { started: 1, completed: 2 },
+          },
+        ],
+      ])
+      const scope = yield* Scope.make()
+      const context = yield* buildRestart(scope, () => Effect.void, [], undefined, undefined, mockShellLayer(shells))
+      const restart = Context.get(context, SessionRestart.Service)
+      const execution = Context.get(context, SessionExecution.Service)
+      const store = yield* SessionStore.Service
+      const sessions = Context.get(context, Session.Service)
+      yield* restart.resumeSuspendedSessions
+      yield* execution.awaitIdle(parent)
+
+      expect((yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+      expect(yield* sessions.inbox(child)).toEqual([])
+      expect((yield* jobs.unacknowledgedBackground).some((item) => item.id === shellID)).toBe(true)
+
+      // Plugin idempotently re-tracks: grace expiry must NOT drop a claimed shell.
+      yield* jobs.trackManagedShell({ id: shellID, sessionID: child, label: "watch build", cancel: Effect.void })
+      yield* TestClock.adjust("35 seconds")
+      yield* Effect.yieldNow
+      expect((yield* jobs.unacknowledgedBackground).some((item) => item.id === shellID)).toBe(true)
+      expect((yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+
+      // Quiet release drops the hold and delivers the held subagent report once with no shell notice.
+      yield* jobs.releaseManagedShell(shellID)
+      yield* execution.awaitIdle(parent)
+      expect((yield* jobs.pendingBackground).some((item) => item.id === shellID)).toBe(false)
+      expect(yield* sessions.inbox(child)).toEqual([])
+      expect((yield* store.messages({ sessionID: child, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+      const parentMessages = (yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")
+      expect(parentMessages).toHaveLength(1)
+      expect(messageText(parentMessages[0])).toContain("Waiting on monitor")
+      expect(messageText(parentMessages[0])).not.toContain("SECRET=token")
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("releases a held subagent across restart when its managed shell disappeared without leaking output", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_restart_missing_managed_parent")
+      const child = sessionID("ses_restart_missing_managed_child")
+      const shellID = ShellSchema.ID.create()
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Missing managed" })
+      yield* seedAssistant(database, child, 2, "Recovered after missing shell")
+      yield* seedSubagentRow(database, {
+        parent,
+        child,
+        notificationID: SessionMessage.ID.create(),
+        status: "running",
+        description: "Missing managed",
+        timeCreated: 100,
+      })
+      yield* seedManagedShellRow(database, {
+        sessionID: child,
+        shellID,
+        label: "watch build",
+        notificationID: SessionMessage.ID.create(),
+      })
+
+      const scope = yield* Scope.make()
+      const context = yield* buildRestart(scope, () => Effect.void, [], undefined, undefined, mockShellLayer(new Map()))
+      const restart = Context.get(context, SessionRestart.Service)
+      const execution = Context.get(context, SessionExecution.Service)
+      const store = yield* SessionStore.Service
+      const sessions = Context.get(context, Session.Service)
+      yield* restart.resumeSuspendedSessions
+      yield* execution.awaitIdle(parent)
+
+      expect((yield* jobs.pendingBackground).some((item) => item.id === shellID)).toBe(false)
+      expect(yield* sessions.inbox(child)).toEqual([])
+      expect((yield* store.messages({ sessionID: child, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+      const parentMessages = (yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")
+      expect(parentMessages).toHaveLength(1)
+      expect(messageText(parentMessages[0])).toContain("Recovered after missing shell")
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("stops and releases an unclaimed managed shell after restart when restoration is missed", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = sessionID("ses_restart_missed_managed_parent")
+      const child = sessionID("ses_restart_missed_managed_child")
+      const shellID = ShellSchema.ID.create()
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Missed restore" })
+      yield* seedAssistant(database, child, 2, "Released after missed restore")
+      yield* seedSubagentRow(database, {
+        parent,
+        child,
+        notificationID: SessionMessage.ID.create(),
+        status: "running",
+        description: "Missed restore",
+        timeCreated: 100,
+      })
+      yield* seedManagedShellRow(database, {
+        sessionID: child,
+        shellID,
+        label: "watch build",
+        notificationID: SessionMessage.ID.create(),
+      })
+
+      const shells = new Map<ShellSchema.ID, ShellSchema.Info>([
+        [
+          shellID,
+          {
+            id: shellID,
+            status: "running",
+            command: "sleep 3600",
+            cwd: "/work",
+            shell: "/bin/sh",
+            file: "/tmp/out",
+            metadata: {},
+            time: { started: 1 },
+          },
+        ],
+      ])
+      const stopped: ShellSchema.ID[] = []
+      const scope = yield* Scope.make()
+      const context = yield* buildRestart(scope, () => Effect.void, [], undefined, undefined, mockShellLayer(shells, stopped))
+      const restart = Context.get(context, SessionRestart.Service)
+      const execution = Context.get(context, SessionExecution.Service)
+      const store = yield* SessionStore.Service
+      const sessions = Context.get(context, Session.Service)
+      yield* restart.resumeSuspendedSessions
+      yield* execution.awaitIdle(parent)
+
+      expect((yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+      expect(stopped).toEqual([])
+
+      yield* TestClock.adjust("30 seconds")
+      yield* Effect.yieldNow
+      yield* execution.awaitIdle(parent)
+      expect(stopped).toEqual([shellID])
+      expect((yield* jobs.pendingBackground).some((item) => item.id === shellID)).toBe(false)
+      expect(yield* sessions.inbox(child)).toEqual([])
+      expect((yield* store.messages({ sessionID: child, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
+      const parentMessages = (yield* store.messages({ sessionID: parent, order: "asc" })).filter((m) => m.type === "synthetic")
+      expect(parentMessages).toHaveLength(1)
+      expect(messageText(parentMessages[0])).toContain("Released after missed restore")
+      yield* Scope.close(scope, Exit.void)
     }),
   )
 })

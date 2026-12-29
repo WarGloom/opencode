@@ -1,4 +1,5 @@
 import { Session } from "@opencode/schema/session"
+import { Shell } from "@opencode/schema/shell"
 import { Tool } from "@opencode/schema/tool"
 import type { Rpc } from "@opencode/schema/rpc"
 import type { OpenCodeEvent } from "@opencode/client"
@@ -853,6 +854,30 @@ export function fromPromise(plugin: Plugin) {
             get: adaptApiMethod(ShellEndpoints["shell.get"], host.shell.get),
             output: adaptApiMethod(ShellEndpoints["shell.output"], host.shell.output),
             remove: adaptApiMethod(ShellEndpoints["shell.remove"], host.shell.remove),
+            track: (input) =>
+              run(
+                Effect.gen(function* () {
+                  const id = yield* Schema.decodeUnknownEffect(Shell.ID)(input.id)
+                  const sessionID = yield* Schema.decodeUnknownEffect(Session.ID)(input.sessionID)
+                  yield* host.shell
+                    .track({
+                      id,
+                      sessionID,
+                      label: input.label,
+                      ...(input.location === undefined ? {} : { location: input.location }),
+                    })
+                    .pipe(
+                      Effect.mapError((error) =>
+                        isMissingSession(error)
+                          ? new SessionNotFoundError({
+                              sessionID: error.sessionID,
+                              message: `Session not found: ${error.sessionID}`,
+                            })
+                          : error,
+                      ),
+                    )
+                }),
+              ),
           },
         }
 

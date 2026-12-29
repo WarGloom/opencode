@@ -34,6 +34,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { Provider } from "@opencode/core/provider"
 import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Shell as ShellSchema } from "@opencode/schema/shell"
 import { Session } from "@opencode/core/session"
 import { Event } from "@opencode/schema/job"
 import { Skill } from "@opencode/schema/skill"
@@ -1645,6 +1646,86 @@ describe("subagent admission lifecycle", () => {
         const completed = yield* host.experimental.subagent.wait({ run: started.run }).pipe(Effect.timeout("2 seconds"))
         expect(completed.receipt.status).toBe("completed")
         expect(yield* userRows(sessions, first.childSessionID)).toEqual([])
+      }),
+    )
+
+    it.live("holds a plugin-admitted subagent for a tracked shell and settles quietly on shell.remove without extra wake", () =>
+      Effect.gen(function* () {
+        const { sessions, host, input, parent, llm } = yield* admissionFixture
+        const jobs = yield* Job.Service
+        const subagent = host.experimental.subagent
+        yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+
+        // Case 1: quiet release without synthetic wake settles the held plugin subagent cleanly.
+        const quietPrepared = yield* subagent.prepare({ ...input, admissionID: "tracked-quiet", target: { kind: "create" } })
+        const firstGate = yield* llm.gate()
+        yield* Effect.addFinalizer(() => firstGate.release)
+        const quietRun = yield* subagent.start({
+          admissionID: quietPrepared.admissionID,
+          prompt: { text: "start monitor" },
+          delivery: "queue",
+          mode: "background",
+          completion: "parent",
+        })
+        if (!quietRun.run) throw new Error("Missing quietRun.run")
+        yield* firstGate.started.pipe(Effect.timeout("5 seconds"))
+        const quietShellID = ShellSchema.ID.create()
+        yield* jobs.trackManagedShell({
+          id: quietShellID,
+          sessionID: quietRun.childSessionID,
+          label: "quiet monitor",
+          cancel: Effect.void,
+        })
+        yield* firstGate.release
+        yield* sessions.wait(quietRun.childSessionID)
+        expect((yield* subagent.wait({ run: quietRun.run, timeout: 0 })).timedOut).toBe(true)
+        expect(yield* jobs.pendingHold(quietRun.childSessionID, quietRun.run.generation)).toBeDefined()
+
+        yield* jobs.releaseManagedShell(quietShellID)
+        const quietDone = yield* subagent.wait({ run: quietRun.run }).pipe(Effect.timeout("5 seconds"))
+        expect(quietDone.receipt.status).toBe("completed")
+
+        // Case 2: plugin delivers synthetic wake then releases tracked shell; child wakes once and reports final answer.
+        const wakePrepared = yield* subagent.prepare({ ...input, admissionID: "tracked-wake", target: { kind: "create" } })
+        let wakeTurn = 0
+        yield* llm.serve(() =>
+          wakeTurn++ === 0 ? TestLLM.text("initial", "initial") : TestLLM.text("after monitor wake", "after"),
+        )
+        const wakeGate1 = yield* llm.gate()
+        yield* Effect.addFinalizer(() => wakeGate1.release)
+        const wakeRun = yield* subagent.start({
+          admissionID: wakePrepared.admissionID,
+          prompt: { text: "start monitor 2" },
+          delivery: "queue",
+          mode: "background",
+          completion: "parent",
+        })
+        if (!wakeRun.run) throw new Error("Missing wakeRun.run")
+        yield* wakeGate1.started.pipe(Effect.timeout("5 seconds"))
+        const wakeShellID = ShellSchema.ID.create()
+        yield* jobs.trackManagedShell({
+          id: wakeShellID,
+          sessionID: wakeRun.childSessionID,
+          label: "wake monitor",
+          cancel: Effect.void,
+        })
+        yield* wakeGate1.release
+        yield* sessions.wait(wakeRun.childSessionID)
+        expect((yield* subagent.wait({ run: wakeRun.run, timeout: 0 })).timedOut).toBe(true)
+
+        const wakeGate2 = yield* llm.gate()
+        yield* Effect.addFinalizer(() => wakeGate2.release)
+        yield* sessions.synthetic({
+          sessionID: wakeRun.childSessionID,
+          text: "Filtered monitor event: ready",
+          description: "Monitor event",
+        })
+        yield* jobs.releaseManagedShell(wakeShellID)
+        yield* wakeGate2.started.pipe(Effect.timeout("5 seconds"))
+        yield* wakeGate2.release
+        const wakeDone = yield* subagent.wait({ run: wakeRun.run }).pipe(Effect.timeout("5 seconds"))
+        expect(wakeDone.receipt.status).toBe("completed")
+        expect(wakeDone.receipt.output).toContain("after monitor wake")
       }),
     )
   })

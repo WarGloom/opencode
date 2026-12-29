@@ -68,6 +68,10 @@ export type SubagentOutboxReport = {
 }
 
 const decodeBackground = Schema.decodeUnknownResult(Background)
+const decodeRecovery = Schema.decodeUnknownOption(RecoverySchema)
+const isManagedShell = (recovery: Recovery | undefined): recovery is Extract<Recovery, { kind: "shell" }> =>
+  recovery?.kind === "shell" && recovery.managed === true
+const safeManagedShellLabel = (label: string) => label.trim() || "background shell"
 const COMPLETED_LIMIT = 25
 
 export type Info = {
@@ -95,6 +99,8 @@ type Active = {
   acknowledged: Deferred.Deferred<void>
   /** While held, a settling run waits here across idle turns so a held subagent job stays running. */
   held?: Deferred.Deferred<void>
+  /** Present only for a restart-rehydrated managed shell until a plugin claims it via ctx.shell.track. */
+  claimed?: Deferred.Deferred<void>
   scope: Scope.Closeable
   generation: number
   blockingSessions: Map<SessionSchema.ID, number>
@@ -270,6 +276,21 @@ export interface Interface {
   ) => Effect.Effect<SubagentReportState>
   readonly recordSubagentReport: (report: SubagentOutboxReport) => Effect.Effect<void>
   readonly deleteBackgroundRow: (notificationID: SessionMessage.ID) => Effect.Effect<void>
+  readonly trackManagedShell: (input: {
+    readonly id: string
+    readonly sessionID: SessionSchema.ID
+    readonly label: string
+    readonly cancel: Effect.Effect<void>
+  }) => Effect.Effect<void, Error>
+  readonly rehydrateManagedShell: (input: {
+    readonly id: string
+    readonly sessionID: SessionSchema.ID
+    readonly label: string
+    readonly notificationID: SessionMessage.ID
+    readonly cancel: Effect.Effect<void>
+  }) => Effect.Effect<{ readonly generation: string; readonly claimed: Deferred.Deferred<void> } | undefined>
+  readonly cancelUnclaimedManagedShell: (id: string, generation: string) => Effect.Effect<boolean>
+  readonly releaseManagedShell: (id: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Job") {}
@@ -363,6 +384,19 @@ export const make = Effect.gen(function* () {
   }
   const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
   const settledListeners = new Set<(info: Info) => Effect.Effect<void>>()
+  const notifySettled = (info: Info) =>
+    Effect.forEach(
+      [...settledListeners],
+      (listener) =>
+        listener(info).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("Job settled listener failed", { id: info.id, cause }).pipe(Effect.asVoid),
+          ),
+        ),
+      { discard: true },
+    )
 
   // Clients follow listed jobs through this instead of polling the list.
   const updated = (listed: JobInfo | undefined) =>
@@ -766,8 +800,8 @@ export const make = Effect.gen(function* () {
     mode: "caller" | "quiet" | "teardown",
     generation?: string,
     execution?: "already-interrupted",
+    guard?: { readonly onlyManaged?: boolean; readonly onlyIfUnclaimed?: boolean },
   ) {
-    const quiet = mode === "quiet"
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
@@ -775,7 +809,10 @@ export const make = Effect.gen(function* () {
         const job = jobs.get(id)
         if (!job) return [{}, jobs]
         if (generation !== undefined && job.info.generation !== generation) return [{}, jobs]
+        if (guard?.onlyManaged && !isManagedShell(job.recovery)) return [{}, jobs]
+        if (guard?.onlyIfUnclaimed && (!job.claimed || Deferred.isDoneUnsafe(job.claimed))) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
+        const quiet = mode === "quiet" || isManagedShell(job.recovery)
         // Settling work is already reporting its outcome, so a quiet cancel can't keep it from notifying.
         if (quiet && job.settling) return [{ info: snapshot(job) }, jobs]
         const next = {
@@ -829,19 +866,8 @@ export const make = Effect.gen(function* () {
     }
     // Quiet and teardown cancels send no completion notice of their own. Let held ancestors recheck
     // whether this cancellation removed their last piece of blocking work.
-    if (result.cancelled && result.info && (mode === "quiet" || mode === "teardown")) {
-      yield* Effect.forEach(
-        [...settledListeners],
-        (listener) =>
-          listener(result.info!).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.failCause(cause)
-                : Effect.logWarning("Job settled listener failed", { id, cause }).pipe(Effect.asVoid),
-            ),
-          ),
-        { discard: true },
-      )
+    if (result.cancelled && result.info && (mode === "quiet" || mode === "teardown" || result.info.quiet)) {
+      yield* notifySettled(result.info)
     }
     return result.info
   }, Effect.uninterruptible)
@@ -898,9 +924,11 @@ export const make = Effect.gen(function* () {
         ? [job.recovery]
         : [],
     )
-    const suspended = (yield* pendingBackground).flatMap((job) => {
+    const suspended = (yield* pendingBackground).flatMap((job): Recovery[] => {
       const recovery = job.recovery
-      if (job.status !== "running" || recovery.kind !== "subagent" || recovery.pluginID === undefined) return []
+      if (job.status !== "running") return []
+      if (isManagedShell(recovery)) return jobs.has(job.id) ? [] : [recovery]
+      if (recovery.kind !== "subagent" || recovery.pluginID === undefined) return []
       const active = jobs.get(recovery.childSessionID)
       if (active?.recovery?.kind === "subagent" && active.recovery.generation === recovery.generation) return []
       return [recovery]
@@ -908,14 +936,18 @@ export const make = Effect.gen(function* () {
     return [...running, ...suspended]
   }).pipe(Effect.withSpan("Job.runningBackground"))
 
-  const unacknowledgedBackground: Interface["unacknowledgedBackground"] = SynchronizedRef.get(state.jobs).pipe(
-    Effect.map((jobs) =>
-      [...jobs.values()].flatMap((job) =>
-        job.isBackgrounded && !job.consumed && job.recovery ? [{ id: job.info.id, recovery: job.recovery }] : [],
-      ),
-    ),
-    Effect.withSpan("Job.unacknowledgedBackground"),
-  )
+  const unacknowledgedBackground: Interface["unacknowledgedBackground"] = Effect.gen(function* () {
+    const jobs = yield* SynchronizedRef.get(state.jobs)
+    const live = [...jobs.values()].flatMap((job) =>
+      job.isBackgrounded && !job.consumed && job.recovery ? [{ id: job.info.id, recovery: job.recovery }] : [],
+    )
+    const pending = (yield* pendingBackground).flatMap((job) =>
+      job.status === "running" && isManagedShell(job.recovery) && !jobs.has(job.id)
+        ? [{ id: job.id, recovery: job.recovery }]
+        : [],
+    )
+    return [...live, ...pending]
+  }).pipe(Effect.withSpan("Job.unacknowledgedBackground"))
 
   const acknowledged: Interface["acknowledged"] = Effect.fn("Job.acknowledged")(function* (id) {
     return (yield* SynchronizedRef.get(state.jobs)).get(id)?.acknowledged
@@ -1158,6 +1190,218 @@ export const make = Effect.gen(function* () {
     db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie, Effect.asVoid),
   )
 
+  const insertManagedShell = Effect.fnUntraced(function* (input: {
+    readonly id: string
+    readonly sessionID: SessionSchema.ID
+    readonly label: string
+    readonly notificationID: SessionMessage.ID
+    readonly started_at: number
+    readonly persist: boolean
+    readonly claimed?: Deferred.Deferred<void>
+    readonly cancel: Effect.Effect<void>
+  }) {
+    const done = yield* Deferred.make<Info>()
+    const backgrounded = yield* Deferred.make<Info>()
+    const scope = yield* Scope.fork(state.scope, "parallel")
+    yield* Scope.addFinalizer(scope, Deferred.interrupt(done))
+    const recovery: Extract<Recovery, { kind: "shell" }> = {
+      kind: "shell",
+      sessionID: input.sessionID,
+      shellID: input.id,
+      command: input.label,
+      managed: true,
+    }
+    const job: Active = {
+      info: {
+        id: input.id,
+        generation: crypto.randomUUID(),
+        type: "shell",
+        title: input.label,
+        status: "running",
+        started_at: input.started_at,
+        metadata: { sessionID: input.sessionID, shellID: input.id },
+        notificationID: input.notificationID,
+      },
+      done,
+      backgrounded,
+      acknowledged: yield* Deferred.make<void>(),
+      ...(input.claimed ? { claimed: input.claimed } : {}),
+      scope,
+      generation: yield* Ref.updateAndGet(state.generations, (generation) => generation + 1),
+      blockingSessions: new Map<SessionSchema.ID, number>(),
+      isBackgrounded: true,
+      settling: false,
+      consumed: false,
+      reported: false,
+      cancelledByCaller: false,
+      recovery,
+      cancel: input.cancel,
+    }
+    if (input.persist) yield* persistBackground(job)
+    return job
+  })
+
+  const forkManagedShell = (job: Active) =>
+    Effect.never.pipe(
+      Effect.exit,
+      Effect.flatMap((exit) => settle(job.info.id, job, exit)),
+      Effect.asVoid,
+      Effect.forkIn(job.scope, { startImmediately: true }),
+    )
+
+  const trackManagedShell: Interface["trackManagedShell"] = Effect.fn("Job.trackManagedShell")(function* (input) {
+    const label = safeManagedShellLabel(input.label)
+    return yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const started_at = yield* Clock.currentTimeMillis
+        const outcome = yield* SynchronizedRef.modifyEffect(
+          state.jobs,
+          Effect.fnUntraced(function* (
+            jobs,
+          ): Effect.fn.Return<readonly [{ readonly created?: Active; readonly updated?: JobInfo }, Map<string, Active>], Error> {
+            const existing = jobs.get(input.id)
+            if (existing?.info.status === "running" && !existing.settling) {
+              if (!isManagedShell(existing.recovery) || existing.recovery.sessionID !== input.sessionID) {
+                return yield* Effect.fail(new Error(`Shell ${input.id} is already tracked by another job`))
+              }
+              if (existing.claimed) yield* Deferred.succeed(existing.claimed, undefined)
+              const labelChanged = existing.info.title !== label || existing.recovery.command !== label
+              if (!labelChanged && existing.claimed === undefined) return [{}, jobs]
+              const recovery: Extract<Recovery, { kind: "shell" }> = { ...existing.recovery, command: label }
+              const next: Active = {
+                ...existing,
+                claimed: undefined,
+                info: { ...existing.info, title: label },
+                recovery,
+              }
+              if (labelChanged) yield* persistBackground(next)
+              return [
+                labelChanged ? { updated: listed(snapshot(next), recovery) } : {},
+                new Map(jobs).set(input.id, next),
+              ]
+            }
+            const rows = yield* db
+              .select()
+              .from(JobTable)
+              .where(eq(JobTable.id, input.id))
+              .all()
+              .pipe(Effect.orDie)
+            const matched = rows.find((row) => {
+              if (row.status !== "running") return false
+              const parsed = decodeRecovery(row.recovery)
+              return Option.isSome(parsed) && isManagedShell(parsed.value) && parsed.value.sessionID === input.sessionID
+            })
+            const job = yield* insertManagedShell({
+              id: input.id,
+              sessionID: input.sessionID,
+              label,
+              notificationID: matched?.notification_id ?? SessionMessage.ID.create(),
+              started_at: matched?.time_created ?? started_at,
+              persist: matched === undefined || matched.title !== label,
+              cancel: input.cancel,
+            })
+            return [{ created: job, updated: listed(snapshot(job), job.recovery) }, new Map(jobs).set(input.id, job)]
+          }),
+        )
+        if (outcome.updated) yield* updated(outcome.updated)
+        if (outcome.created) yield* forkManagedShell(outcome.created)
+      }),
+    )
+  })
+
+  const rehydrateManagedShell: Interface["rehydrateManagedShell"] = Effect.fn("Job.rehydrateManagedShell")(
+    function* (input) {
+      const label = safeManagedShellLabel(input.label)
+      return yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const row = yield* db
+            .select({ time_created: JobTable.time_created })
+            .from(JobTable)
+            .where(eq(JobTable.notification_id, input.notificationID))
+            .get()
+            .pipe(Effect.orDie)
+          const started_at = row?.time_created ?? (yield* Clock.currentTimeMillis)
+          const claimed = yield* Deferred.make<void>()
+          const created = yield* SynchronizedRef.modifyEffect(
+            state.jobs,
+            Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [Active | undefined, Map<string, Active>]> {
+              const existing = jobs.get(input.id)
+              if (existing?.info.status === "running" && !existing.settling) return [undefined, jobs]
+              const job = yield* insertManagedShell({
+                id: input.id,
+                sessionID: input.sessionID,
+                label,
+                notificationID: input.notificationID,
+                started_at,
+                persist: false,
+                claimed,
+                cancel: input.cancel,
+              })
+              return [job, new Map(jobs).set(input.id, job)]
+            }),
+          )
+          if (!created) return undefined
+          yield* updated(listed(snapshot(created), created.recovery))
+          yield* forkManagedShell(created)
+          return { generation: created.info.generation, claimed }
+        }),
+      )
+    },
+  )
+
+  const cancelUnclaimedManagedShell: Interface["cancelUnclaimedManagedShell"] = Effect.fn(
+    "Job.cancelUnclaimedManagedShell",
+  )((id, generation) =>
+    cancelInternal(id, "quiet", generation, undefined, { onlyManaged: true, onlyIfUnclaimed: true }).pipe(
+      Effect.map((info) => info?.quiet === true),
+    ),
+  )
+
+  const releaseManagedShell: Interface["releaseManagedShell"] = Effect.fn("Job.releaseManagedShell")(function* (id) {
+    yield* cancelInternal(id, "quiet", undefined, undefined, { onlyManaged: true })
+    const cleared = yield* SynchronizedRef.modifyEffect(
+      state.jobs,
+      Effect.fnUntraced(function* (jobs) {
+        const live = jobs.get(id)
+        if (live && !isManagedShell(live.recovery))
+          return [[] as ReadonlyArray<{ readonly info: Info; readonly recovery: Recovery }>, jobs] as const
+        const rows = yield* db
+          .select()
+          .from(JobTable)
+          .where(eq(JobTable.id, id))
+          .all()
+          .pipe(Effect.orDie)
+        const orphaned: Array<{ readonly info: Info; readonly recovery: Recovery }> = []
+        const now = yield* Clock.currentTimeMillis
+        for (const row of rows) {
+          const parsed = decodeRecovery(row.recovery)
+          if (Option.isNone(parsed) || !isManagedShell(parsed.value)) continue
+          if (live?.info.status === "running" && live.info.notificationID === row.notification_id) continue
+          yield* deleteBackgroundRow(row.notification_id)
+          orphaned.push({
+            info: {
+              id: row.id,
+              generation: row.notification_id,
+              type: "shell",
+              title: row.title ?? undefined,
+              status: "cancelled",
+              started_at: row.time_created,
+              completed_at: now,
+              notificationID: row.notification_id,
+              quiet: true,
+            },
+            recovery: parsed.value,
+          })
+        }
+        return [orphaned, jobs] as const
+      }),
+    )
+    for (const item of cleared) {
+      yield* updated(listed(item.info, item.recovery))
+      yield* notifySettled(item.info)
+    }
+  })
+
   return Service.of({
     get,
     progress,
@@ -1196,6 +1440,10 @@ export const make = Effect.gen(function* () {
     finishCompletionMember: completionGroups.finish,
     recordSubagentReport,
     deleteBackgroundRow,
+    trackManagedShell,
+    rehydrateManagedShell,
+    cancelUnclaimedManagedShell,
+    releaseManagedShell,
   })
 })
 

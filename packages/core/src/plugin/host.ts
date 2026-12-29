@@ -23,6 +23,7 @@ import { FileAccess } from "../file-access.js"
 import { Variant } from "../variant.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
+import { Job } from "../job.js"
 import { IntegrationConnection } from "../integration/connection.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
@@ -79,6 +80,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
   const commands = yield* Command.Service
   const bus = yield* Bus.Service
   const integration = yield* Integration.Service
+  const jobs = yield* Job.Service
   const kv = yield* KV.Service
   const mcp = yield* Mcp.Service
   const environment = yield* Environment.Service
@@ -755,8 +757,25 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
       remove: (input) =>
         fromLocation(input, Shell.Service, shells, knownShell((shell) => shell.remove(input.id))).pipe(
           Effect.catchTag("Shell.NotFoundError", () => Effect.void),
+          Effect.andThen(jobs.releaseManagedShell(input.id)),
           Effect.asVoid,
         ),
+      track: (input) =>
+        Effect.gen(function* () {
+          yield* sessions.get(input.sessionID)
+          yield* fromLocation(input, Shell.Service, shells, (shell) =>
+            knownShell((current) => current.get(input.id))(shell).pipe(
+              Effect.andThen(
+                jobs.trackManagedShell({
+                  id: input.id,
+                  sessionID: input.sessionID,
+                  label: input.label,
+                  cancel: Effect.suspend(() => shell.stop(input.id, "killed")).pipe(Effect.ignore),
+                }),
+              ),
+            ),
+          )
+        }).pipe(Effect.asVoid),
     },
     tool: {
       transform: tools.transform,
@@ -1038,6 +1057,7 @@ export const requirements = LayerNode.group([
   Command.node,
   Bus.node,
   Integration.node,
+  Job.node,
   KV.node,
   Mcp.node,
   Environment.node,
