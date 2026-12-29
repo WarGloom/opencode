@@ -286,7 +286,7 @@ export const make = Effect.gen(function* () {
           (streamFailure.reason._tag === "ContextOverflow" || streamFailure.reason._tag === "PayloadTooLarge")
             ? yield* restore(input.recoverOverflow)
             : false
-        if (overflow === true || typeof overflow === "object") {
+        if (overflow === true) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,
             model: input.model.ref,
