@@ -770,7 +770,10 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
                   id: input.id,
                   sessionID: input.sessionID,
                   label: input.label,
-                  cancel: Effect.suspend(() => shell.stop(input.id, "killed")).pipe(Effect.ignore),
+                  cancel: Effect.suspend(() => shell.stop(input.id, "killed")).pipe(
+                    Effect.ignore,
+                    Effect.andThen(Effect.suspend(() => shell.remove(input.id)).pipe(Effect.ignore)),
+                  ),
                 }),
               ),
             ),

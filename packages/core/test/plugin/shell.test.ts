@@ -167,3 +167,42 @@ it.live("tracks shells with safe labels, handles fast exits, and releases quietl
     yield* jobs.cancel(normalID, { quiet: true })
   }),
 )
+
+it.live("native cancellation stops and removes running or just-exited tracked shells so stale re-tracks fail", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const location = yield* Location.Service
+    const sessions = yield* Session.Service
+    const jobs = yield* Job.Service
+    const session = yield* sessions.create({ location: { directory: location.directory } })
+
+    yield* PluginPromise.fromPromise({
+      id: "test.shell-track-cancel",
+      async setup(ctx) {
+        const { data: running } = await ctx.shell.create({ command: "sleep 60" })
+        await ctx.shell.track({ id: running.id, sessionID: session.id, label: "running watch" })
+        await Effect.runPromise(jobs.cancel(running.id, { quiet: true }))
+        expect((await Effect.runPromise(jobs.pendingBackground)).some((row) => row.id === running.id)).toBe(false)
+        await expect(ctx.shell.get({ id: running.id })).rejects.toMatchObject({ _tag: "Shell.NotFoundError" })
+        await expect(
+          ctx.shell.track({ id: running.id, sessionID: session.id, label: "running watch" }),
+        ).rejects.toMatchObject({ _tag: "Shell.NotFoundError" })
+
+        const { data: exited } = await ctx.shell.create({ command: "echo done" })
+        known.set(exited.id as ShellSchema.ID, {
+          ...known.get(exited.id as ShellSchema.ID)!,
+          status: "exited",
+          exit: 0,
+          time: { started: 1, completed: 2 },
+        })
+        await ctx.shell.track({ id: exited.id, sessionID: session.id, label: "exited watch" })
+        await Effect.runPromise(jobs.cancelManagedShells(session.id))
+        expect((await Effect.runPromise(jobs.pendingBackground)).some((row) => row.id === exited.id)).toBe(false)
+        await expect(ctx.shell.get({ id: exited.id })).rejects.toMatchObject({ _tag: "Shell.NotFoundError" })
+        await expect(
+          ctx.shell.track({ id: exited.id, sessionID: session.id, label: "exited watch" }),
+        ).rejects.toMatchObject({ _tag: "Shell.NotFoundError" })
+      },
+    }).effect(yield* PluginHost.make(plugins, "test"))
+  }),
+)

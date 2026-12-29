@@ -76,8 +76,10 @@ const cancelHook = (
   execution: SessionExecution.Interface,
   id: SessionSchema.ID,
   stopTree?: StopTree,
+  cancelManaged?: (sessionID: SessionSchema.ID) => Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
+    yield* cancelManaged ? cancelManaged(id) : jobs.cancelManagedShells(id)
     if (yield* execution.isActive(id)) return
     // Only the real coordinator knows held idle subagents; a lightweight test double without the hook
     // leaves active cancellation to the run's interrupt handler.
@@ -208,6 +210,16 @@ const make = Effect.gen(function* () {
   const sessions = yield* Session.Service
   const jobs = yield* Job.Service
   const { stopTree } = SessionStopTree.make(sessions, jobs)
+  const cancelManagedTree = (sessionID: SessionSchema.ID, seen = new Set<SessionSchema.ID>()): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      if (seen.has(sessionID)) return
+      seen.add(sessionID)
+      yield* jobs.cancelManagedShells(sessionID)
+      const children = yield* sessions
+        .list({ parentID: sessionID, limit: 1000 })
+        .pipe(Effect.orElseSucceed(() => ({ data: [] })))
+      yield* Effect.forEach(children.data, (child) => cancelManagedTree(child.id, seen), { discard: true })
+    })
   const admissions = yield* SubagentAdmissionStore.Service
   const execution = yield* SessionExecution.Service
   const instances = yield* Instance.Service
@@ -600,7 +612,7 @@ const make = Effect.gen(function* () {
         notificationID:
           recovery.generation === undefined ? undefined : SessionMessage.ID.make(`msg_subagent_${recovery.generation}`),
         durable: recovery.pluginID !== undefined,
-        cancel: cancelHook(jobs, execution, recovery.childSessionID, stopTree),
+        cancel: cancelHook(jobs, execution, recovery.childSessionID, stopTree, cancelManagedTree),
         accept:
           recovery.pluginID === undefined
             ? undefined

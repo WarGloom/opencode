@@ -1728,6 +1728,82 @@ describe("subagent admission lifecycle", () => {
         expect(wakeDone.receipt.output).toContain("after monitor wake")
       }),
     )
+
+    it.live("closes tracked managed shells when experimental.subagent.cancel stops an active or idle child", () =>
+      Effect.gen(function* () {
+        const { sessions, host, input, parent, llm } = yield* admissionFixture
+        const jobs = yield* Job.Service
+        const execution = yield* SessionExecution.Service
+        const subagent = host.experimental.subagent
+        yield* sessions.setPermissions({ sessionID: parent.id, permissions: [{ action: "subagent", resource: "reviewer", effect: "allow" }] })
+
+        // Case 1: active child cancelled mid-turn while holding a tracked managed shell.
+        const activePrepared = yield* subagent.prepare({ ...input, admissionID: "cancel-active-managed", target: { kind: "create" } })
+        const activeGate = yield* llm.gate()
+        yield* Effect.addFinalizer(() => activeGate.release)
+        const activeRun = yield* subagent.start({
+          admissionID: activePrepared.admissionID,
+          prompt: { text: "run active monitor" },
+          delivery: "queue",
+          mode: "background",
+          completion: "parent",
+        })
+        if (!activeRun.run) throw new Error("Missing activeRun.run")
+        yield* activeGate.started.pipe(Effect.timeout("5 seconds"))
+        expect(yield* execution.isActive(activeRun.childSessionID)).toBe(true)
+
+        const activeShellID = ShellSchema.ID.create()
+        let activeClosed = 0
+        yield* jobs.trackManagedShell({
+          id: activeShellID,
+          sessionID: activeRun.childSessionID,
+          label: "active monitor",
+          cancel: Effect.sync(() => {
+            activeClosed++
+          }),
+        })
+        const cancelledActive = yield* subagent.cancel({ run: activeRun.run })
+        expect(cancelledActive.status).toBe("cancelled")
+        expect(activeClosed).toBe(1)
+        expect((yield* jobs.unacknowledgedBackground).some((item) => item.id === activeShellID)).toBe(false)
+        expect((yield* jobs.pendingBackground).some((item) => item.id === activeShellID)).toBe(false)
+        yield* activeGate.release
+        yield* sessions.wait(activeRun.childSessionID)
+
+        // Case 2: idle held child cancelled while holding a tracked managed shell.
+        const idlePrepared = yield* subagent.prepare({ ...input, admissionID: "cancel-idle-managed", target: { kind: "create" } })
+        const idleGate = yield* llm.gate()
+        yield* Effect.addFinalizer(() => idleGate.release)
+        const idleRun = yield* subagent.start({
+          admissionID: idlePrepared.admissionID,
+          prompt: { text: "run idle monitor" },
+          delivery: "queue",
+          mode: "background",
+          completion: "parent",
+        })
+        if (!idleRun.run) throw new Error("Missing idleRun.run")
+        yield* idleGate.started.pipe(Effect.timeout("5 seconds"))
+        const idleShellID = ShellSchema.ID.create()
+        let idleClosed = 0
+        yield* jobs.trackManagedShell({
+          id: idleShellID,
+          sessionID: idleRun.childSessionID,
+          label: "idle monitor",
+          cancel: Effect.sync(() => {
+            idleClosed++
+          }),
+        })
+        yield* idleGate.release
+        yield* sessions.wait(idleRun.childSessionID)
+        expect((yield* subagent.wait({ run: idleRun.run, timeout: 0 })).timedOut).toBe(true)
+
+        const cancelledIdle = yield* subagent.cancel({ run: idleRun.run })
+        expect(cancelledIdle.status).toBe("cancelled")
+        expect(idleClosed).toBe(1)
+        expect((yield* jobs.unacknowledgedBackground).some((item) => item.id === idleShellID)).toBe(false)
+        expect((yield* jobs.pendingBackground).some((item) => item.id === idleShellID)).toBe(false)
+      }),
+    )
   })
 
 })

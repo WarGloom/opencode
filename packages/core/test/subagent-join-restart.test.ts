@@ -776,7 +776,11 @@ describe("held subagent restart recovery", () => {
       .run()
       .pipe(Effect.orDie)
 
-  const mockShellLayer = (shells: Map<ShellSchema.ID, ShellSchema.Info>, stopped: ShellSchema.ID[] = []) =>
+  const mockShellLayer = (
+    shells: Map<ShellSchema.ID, ShellSchema.Info>,
+    stopped: ShellSchema.ID[] = [],
+    removed: ShellSchema.ID[] = [],
+  ) =>
     Layer.mock(Shell.Service, {
       get: (id) =>
         Effect.suspend(() => {
@@ -791,6 +795,12 @@ describe("held subagent restart recovery", () => {
           const next: ShellSchema.Info = { ...info, status: reason, time: { ...info.time, completed: 2 } }
           shells.set(id, next)
           return Effect.succeed(next)
+        }),
+      remove: (id) =>
+        Effect.suspend(() => {
+          removed.push(id)
+          if (!shells.delete(id)) return Effect.fail(new Shell.NotFoundError({ id }))
+          return Effect.void
         }),
       awaitRecovery: Effect.void,
       pendingRecovery: () => undefined,
@@ -958,8 +968,9 @@ describe("held subagent restart recovery", () => {
         ],
       ])
       const stopped: ShellSchema.ID[] = []
+      const removed: ShellSchema.ID[] = []
       const scope = yield* Scope.make()
-      const context = yield* buildRestart(scope, () => Effect.void, [], undefined, undefined, mockShellLayer(shells, stopped))
+      const context = yield* buildRestart(scope, () => Effect.void, [], undefined, undefined, mockShellLayer(shells, stopped, removed))
       const restart = Context.get(context, SessionRestart.Service)
       const execution = Context.get(context, SessionExecution.Service)
       const store = yield* SessionStore.Service
@@ -974,6 +985,8 @@ describe("held subagent restart recovery", () => {
       yield* Effect.yieldNow
       yield* execution.awaitIdle(parent)
       expect(stopped).toEqual([shellID])
+      expect(removed).toEqual([shellID])
+      expect(shells.has(shellID)).toBe(false)
       expect((yield* jobs.pendingBackground).some((item) => item.id === shellID)).toBe(false)
       expect(yield* sessions.inbox(child)).toEqual([])
       expect((yield* store.messages({ sessionID: child, order: "asc" })).filter((m) => m.type === "synthetic")).toEqual([])
@@ -981,6 +994,35 @@ describe("held subagent restart recovery", () => {
       expect(parentMessages).toHaveLength(1)
       expect(messageText(parentMessages[0])).toContain("Released after missed restore")
       yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("does not resurrect a released managed shell row during rehydration", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const child = sessionID("ses_restart_no_resurrect_child")
+      const shellID = ShellSchema.ID.create()
+      const notificationID = SessionMessage.ID.create()
+      yield* seedSessions(database, [child])
+      yield* seedManagedShellRow(database, {
+        sessionID: child,
+        shellID,
+        label: "watch build",
+        notificationID,
+      })
+
+      yield* jobs.releaseManagedShell(shellID)
+      const rehydrated = yield* jobs.rehydrateManagedShell({
+        id: shellID,
+        sessionID: child,
+        label: "watch build",
+        notificationID,
+        cancel: Effect.void,
+      })
+      expect(rehydrated).toBeUndefined()
+      expect((yield* jobs.unacknowledgedBackground).some((item) => item.id === shellID)).toBe(false)
+      expect((yield* jobs.pendingBackground).some((item) => item.id === shellID)).toBe(false)
     }),
   )
 })

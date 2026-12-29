@@ -351,6 +351,7 @@ export const make = Effect.gen(function* () {
       }
       // After a restart the row can outlive its Job: a recovery that failed before `ready` never started one.
       yield* subagents.settleOrphans(entry.childSessionID)
+      yield* jobs.cancelManagedShells(entry.childSessionID)
     }
     yield* admissions.cancelAuthorization(
       pluginID,

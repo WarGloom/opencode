@@ -933,7 +933,10 @@ export const layer = (options?: Options) =>
             sessionID: recovery.sessionID,
             label: recovery.command,
             notificationID: background.notificationID,
-            cancel: Effect.suspend(() => shell.stop(id, "killed")).pipe(Effect.ignore),
+            cancel: Effect.suspend(() => shell.stop(id, "killed")).pipe(
+              Effect.ignore,
+              Effect.andThen(Effect.suspend(() => shell.remove(id)).pipe(Effect.ignore)),
+            ),
           })
           if (!rehydrated) return
           const awaitPlugins = plugins?.awaitActivation ?? Effect.void
@@ -1559,8 +1562,14 @@ export const layer = (options?: Options) =>
               }
               if (recovery.kind === "shell" && background.status === "running") {
                 const shell = yield* shellOf(recovery.sessionID)
-                if (shell && Schema.is(ID)(recovery.shellID))
-                  yield* stopDeadWorkerShell(recovery.sessionID, shell, recovery.shellID)
+                if (shell && Schema.is(ID)(recovery.shellID)) {
+                  if (recovery.managed === true) {
+                    yield* shell.stop(recovery.shellID, "killed").pipe(
+                      Effect.ignore,
+                      Effect.andThen(shell.remove(recovery.shellID).pipe(Effect.ignore)),
+                    )
+                  } else yield* stopDeadWorkerShell(recovery.sessionID, shell, recovery.shellID)
+                }
               }
               yield* jobs.completeBackground(background.notificationID)
             }
